@@ -152,7 +152,12 @@ logread -e cnkrouter -f
 cnkrouter --config=/var/etc/cnkrouter.conf --probe   # 0=在线 2=门户 3=离线
 cnkrouter --config=/var/etc/cnkrouter.conf --once    # 完整走一遍并复测
 # 只读采集诊断日志（脱敏后输出；默认最近 15 分钟，也可 --around="2026-11-25 13:00:00" 取前后各 2 分钟）
+# 脱敏在写盘前完成：账号/凭据、门户参数、IP、MAC（含 ARP 快照 lladdr 与截断形态）、12 位数字
 cnkrouter --config=/var/etc/cnkrouter.conf --diagnose --minutes=15 --out=/tmp/diag.log
+# 回退日志目录默认 /tmp/cnkrouter；测试/特殊部署可加 --fallback=<目录>
+# 系统日志来源：默认 logread -e cnkrouter，按时间窗过滤；未采集会在头部写明原因
+# 文件日志为空但系统日志有记录时仍会导出；两者都空会打「未采集到任何日志」警告
+# 测试/特殊部署可用 --syslog-file=<已抓好的 logread 输出> 替代系统日志
 cnkrouter --selftest                                  # 不联网，验 AES/Base64/URL/JSON
 cnkrouter --version                                  # 版本 + git 提交 + 构建时间
 ```
@@ -522,6 +527,7 @@ DNS 挂掉时依然可用。第 1 层因 DNS 失败时，只有「AC 复核 `res
   ARP / AC `chkstatus` / conntrack / load / WAN IP 快照；
 - 日志 `/mnt/data/log/cnkrouter/blips-YYYY-MM-DD.log`（**600**：里面有 WAN IP、
   网关 ARP 与 AC 回包字段），`flock` 保证单实例。
+  这些原始日志**只在本机**；需要外发时走 `--diagnose`，MAC/IP/账号在写盘前脱敏。
 
 ipk **只安装文件、不写 cron**：装包与升级都不会自动开启探针（默认不启动）。
 启用（crond 自动重读，不用 `restart cnkrouter`）：

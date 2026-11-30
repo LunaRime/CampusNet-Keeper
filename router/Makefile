@@ -47,6 +47,7 @@ test: $(OUT)/cnkrouter
 	python3 tests/e2e_test.py $(OUT)/cnkrouter
 	python3 tests/test_reload.py $(OUT)/cnkrouter
 	python3 tests/test_diag.py $(OUT)/cnkrouter
+	python3 tests/test_diag_redaction.py $(OUT)/cnkrouter
 
 clean:
 	rm -rf $(OUT)

@@ -1400,6 +1400,39 @@ static int diag_key_before(const char *s, size_t i) {
     return i == 0 || !(isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_');
 }
 
+/* 从 i 起数 hh(:|-)hh… 的组数（最多 6 组）。 */
+static size_t diag_mac_groups(const char *s, size_t i) {
+    size_t g;
+    for (g = 0; g < 6; ++g) {
+        size_t p = i + g * 3;
+        if (!isxdigit((unsigned char)s[p]) || !isxdigit((unsigned char)s[p + 1])) break;
+        if (g < 5 && s[p + 2] != ':' && s[p + 2] != '-') break;
+    }
+    return g;
+}
+
+/* MAC / 设备标识：ARP 快照的 lladdr 与「改 MAC 为 …」日志都会带 6 组 2 位十六进制。
+ * 返回要整体打码的字节数，0 = 不是。与 Windows 端 DiagExport::RedactForExport 同口径：
+ * 输出定长占位符，不保留原值的任何一段。
+ *
+ * 快照被 cut 截断时（lladdr 后只剩 3~5 组）也按设备标识打码 —— 半截 MAC 仍含 OUI。
+ * 全 6 组则不限上下文；3~5 组只认紧跟在 "lladdr " 后面的，避免把时间串等误判。 */
+static size_t diag_mac_len(const char *s, size_t i) {
+    size_t g, n;
+    if (!diag_key_before(s, i)) return 0;
+    g = diag_mac_groups(s, i);
+    if (g == 6) {
+        if (isxdigit((unsigned char)s[i + 17])) return 0;   /* 更长 token 的一部分 */
+        return 17;
+    }
+    if (g >= 3 && i >= 7 && strncasecmp(s + i - 7, "lladdr ", 7) == 0) {
+        n = g * 3 - 1;                                       /* 不带走后面的分隔符 */
+        if (isxdigit((unsigned char)s[i + n])) return 0;
+        return n;
+    }
+    return 0;
+}
+
 /* 键值对：password=/userid=/username=... 的值整体打码 */
 static size_t diag_key_len(const char *s, size_t i) {
     static const char *keys[] = {"password", "passwd", "pwd", "token", "secret",
@@ -1415,8 +1448,16 @@ static size_t diag_key_len(const char *s, size_t i) {
 /* 单行脱敏。中文原样保留（按字节扫描，只替换 ASCII 片段）。 */
 static void diag_redact(const char *in, char *out, size_t cap) {
     size_t i = 0, o = 0;
-    while (in[i] && o + 8 < cap) {
+    /* 预留最长占位符 + NUL 的空间，避免替换变长时越界 */
+    while (in[i] && o + 32 < cap) {
         size_t kl = 0;
+        size_t ml;
+        if ((ml = diag_mac_len(in, i)) != 0) {   /* MAC 先于数字/IP 规则识别 */
+            memcpy(out + o, "xx-xx-xx-xx-xx-xx", 17);
+            o += 17;
+            i += ml;
+            continue;
+        }
         if (diag_key_before(in, i) && (kl = diag_key_len(in, i)) != 0) {
             memcpy(out + o, in + i, kl + 1);   /* key= */
             o += kl + 1;
@@ -1462,11 +1503,187 @@ static int diag_cmp_line(const void *a, const void *b) {
     return strncmp(*(const char *const *)a, *(const char *const *)b, 19);
 }
 
-static int run_diagnose(const Config *cfg, int minutes, const char *around, const char *out_path) {
+/* ---------------- 诊断：系统日志来源 ----------------
+ *
+ * 文件日志（log_dir / 回退目录）可能为空：数据盘没挂好、刚启动、或只有
+ * logread 里的关键状态。旧导出只看文件，这种情况下会生成一个只有头部的
+ * “完整”文件，误导排查。这里额外采集 logread -e cnkrouter，并在头部明确
+ * 写「已采集 / 未采集（原因）」；两者都空时再打一条警告。
+ *
+ * --syslog-file= 仅用于测试/特殊部署：直接读一份已抓好的 logread 输出，
+ * 不执行外部命令（Windows 单测也能覆盖解析、时间窗与脱敏）。
+ */
+#define DIAG_MAX_SYSLOG_LINES 2000
+
+static int diag_push_line(char ***lines, int *n, int *cap, const char *text) {
+    char *dup;
+    if (*n >= *cap) {
+        int ncap = *cap ? *cap * 2 : 64;
+        char **grown = (char **)realloc(*lines, (size_t)ncap * sizeof(char *));
+        if (!grown) return 0;
+        *lines = grown;
+        *cap = ncap;
+    }
+    dup = (char *)malloc(strlen(text) + 1);
+    if (!dup) return 0;
+    strcpy(dup, text);
+    (*lines)[(*n)++] = dup;
+    return 1;
+}
+static int diag_month_num(const char *m) {
+    static const char *names[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int i;
+    for (i = 0; i < 12; ++i)
+        if (strncasecmp(m, names[i], 3) == 0) return i + 1;
+    return 0;
+}
+
+/* 系统日志时间戳：logread 常见 "Mon Nov 30 12:00:00 2026"；
+ * 测试文件用与 CNK 日志相同的 "YYYY-MM-DD HH:MM:SS"。解析失败则不过滤
+ * （仍保留行，头部会写明有多少行时间无法解析）。 */
+static int diag_parse_syslog_ts(const char *line, time_t *out) {
+    if (diag_parse_ts(line, out)) return 1;
+#ifndef _WIN32
+    {
+        char wd[8] = {0}, mon[8] = {0};
+        int day, hh, mm, ss, year;
+        struct tm tmv;
+        int m;
+        if (sscanf(line, "%7s %7s %d %d:%d:%d %d", wd, mon, &day, &hh, &mm, &ss,
+                   &year) == 7) {
+            m = diag_month_num(mon);
+        } else if (sscanf(line, "%7s %d %d:%d:%d %d", mon, &day, &hh, &mm, &ss,
+                          &year) == 6) {
+            m = diag_month_num(mon);
+        } else {
+            return 0;
+        }
+        if (m <= 0) return 0;
+        memset(&tmv, 0, sizeof tmv);
+        tmv.tm_year = year - 1900;
+        tmv.tm_mon = m - 1;
+        tmv.tm_mday = day;
+        tmv.tm_hour = hh;
+        tmv.tm_min = mm;
+        tmv.tm_sec = ss;
+        tmv.tm_isdst = -1;
+        {
+            time_t t = mktime(&tmv);
+            if (t == (time_t)-1) return 0;
+            *out = t;
+            return 1;
+        }
+    }
+#endif
+    return 0;
+}
+
+/* 返回采集到的行数（0 = 未采集，status 写原因）。 */
+static int diag_collect_syslog(const char *file, time_t start, time_t end,
+                               char ***out_lines, int *out_n, char *status,
+                               size_t status_cap, int *seen, int *skipped,
+                               int *unparsed, int *truncated) {
+    FILE *fp = NULL;
+    int pipe_src = 0;
+    char source[160] = "";
+    char **lines = NULL;
+    int n = 0, cap = 0;
+
+    *out_lines = NULL;
+    *out_n = 0;
+    *seen = *skipped = *unparsed = *truncated = 0;
+    status[0] = '\0';
+
+    if (file && file[0]) {
+        fp = fopen(file, "r");
+        if (!fp) {
+            snprintf(status, status_cap, "未采集（指定文件不存在或不可读：%s）", file);
+            return 0;
+        }
+        snprintf(source, sizeof source, "文件 %s", file);
+    } else {
+#ifndef _WIN32
+        fp = popen("logread -e cnkrouter 2>/dev/null", "r");
+        if (!fp) {
+            snprintf(status, status_cap, "未采集（logread 不可用）");
+            return 0;
+        }
+        pipe_src = 1;
+        snprintf(source, sizeof source, "logread -e cnkrouter");
+#else
+        snprintf(status, status_cap, "未采集（当前平台没有 logread）");
+        return 0;
+#endif
+    }
+
+    {
+        char line[1024];
+        while (fgets(line, sizeof line, fp)) {
+            size_t len = strlen(line);
+            time_t t = 0;
+            int parsed;
+            char red[1024];
+            while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            if (!len) continue;
+            ++*seen;
+            parsed = diag_parse_syslog_ts(line, &t);
+            if (parsed && (t < start || t > end)) {
+                ++*skipped;
+                continue;
+            }
+            if (!parsed) ++*unparsed;
+            if (n >= DIAG_MAX_SYSLOG_LINES) {
+                *truncated = 1;
+                break;
+            }
+            diag_redact(line, red, sizeof red);
+            if (!diag_push_line(&lines, &n, &cap, red)) {
+                *truncated = 1;
+                break;
+            }
+        }
+    }
+#ifndef _WIN32
+    if (pipe_src) pclose(fp); else fclose(fp);
+#else
+    (void)pipe_src;
+    fclose(fp);
+#endif
+
+    *out_lines = lines;
+    *out_n = n;
+    if (n == 0) {
+        if (*seen == 0)
+            snprintf(status, status_cap, "%s（未采集：无输出）", source);
+        else if (*skipped == *seen)
+            snprintf(status, status_cap, "%s（未采集：%d 行均在时间窗外）", source,
+                     *skipped);
+        else
+            snprintf(status, status_cap, "%s（未采集：无可用记录）", source);
+    } else {
+        int used = snprintf(status, status_cap, "%s（已采集 %d 行", source, n);
+        if (*skipped && used > 0 && (size_t)used < status_cap)
+            used += snprintf(status + used, status_cap - (size_t)used,
+                             "；%d 行在时间窗外", *skipped);
+        if (*unparsed && used > 0 && (size_t)used < status_cap)
+            used += snprintf(status + used, status_cap - (size_t)used,
+                             "；%d 行时间无法解析、未过滤", *unparsed);
+        if (*truncated && used > 0 && (size_t)used < status_cap)
+            snprintf(status + used, status_cap - (size_t)used, "；已达行数上限");
+        if ((size_t)used < status_cap - 1) strcat(status, "）");
+    }
+    return n;
+}
+
+static int run_diagnose(const Config *cfg, int minutes, const char *around,
+                        const char *out_path, const char *fallback_dir,
+                        const char *syslog_file) {
     const time_t now = time(NULL);
     time_t start, end;
     char tsbuf[32], s1[32], s2[32];
     const char *dirs[2];
+    const char *fallback = (fallback_dir && fallback_dir[0]) ? fallback_dir : "/tmp/cnkrouter";
     int ndirs = 0, d, n = 0, cap_lines = 0, truncated = 0;
     char **lines = NULL;
     size_t bytes = 0;
@@ -1474,6 +1691,10 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
     int nmissing = 0;
     char sources[8][160];
     int nsources = 0;
+    char **syslog_lines = NULL;
+    int syslog_n = 0, syslog_seen = 0, syslog_skipped = 0, syslog_unparsed = 0;
+    int syslog_truncated = 0;
+    char syslog_status[192];
     FILE *out = stdout;
 
     if (around && around[0]) {
@@ -1501,9 +1722,11 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
 #endif
     }
 
-    /* 目录：生效的 log_dir + tmpfs 回退（去重） */
+    /* 目录：生效的 log_dir + 回退目录（去重）。回退目录默认 /tmp/cnkrouter，
+     * --fallback= 用于测试/特殊部署：测试必须能把两份日志都放进临时目录，
+     * 不能依赖、更不能清理运行中的守护进程日志。 */
     dirs[ndirs++] = cfg->log_dir;
-    if (strcmp(cfg->log_dir, "/tmp/cnkrouter") != 0) dirs[ndirs++] = "/tmp/cnkrouter";
+    if (strcmp(cfg->log_dir, fallback) != 0) dirs[ndirs++] = fallback;
 
     {
         char day[4][16];
@@ -1572,6 +1795,11 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
 
     if (n > 1) qsort(lines, (size_t)n, sizeof(char *), diag_cmp_line);
 
+    diag_collect_syslog(syslog_file, start, end, &syslog_lines, &syslog_n,
+                        syslog_status, sizeof syslog_status,
+                        &syslog_seen, &syslog_skipped, &syslog_unparsed,
+                        &syslog_truncated);
+
     diag_stamp(now, tsbuf, sizeof tsbuf);
     diag_stamp(start, s1, sizeof s1);
     diag_stamp(end, s2, sizeof s2);
@@ -1590,6 +1818,18 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
         for (k = 0; k < nsources; ++k) fprintf(out, "%s%s", k ? ", " : "", sources[k]);
     }
     fprintf(out, "\n");
+    if (nsources == 0)
+        fprintf(out, "# 文件日志: 未采集（时间窗内两个目录都没有日志文件）\n");
+    fprintf(out, "# 系统日志: %s\n", syslog_status);
+    if (syslog_n == 0) {
+        if (n == 0)
+            fprintf(out, "# 警告: 未采集到任何日志（文件日志与系统日志均为空），"
+                         "本文件仅含头部信息\n");
+        else
+            fprintf(out, "# 警告: 系统日志未采集，导出仅含文件日志\n");
+    } else if (n == 0) {
+        fprintf(out, "# 警告: 文件日志为空，导出仅含系统日志（可能不完整）\n");
+    }
     if (nmissing) {
         int k;
         fprintf(out, "# 缺失: ");
@@ -1599,7 +1839,7 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
     if (truncated)
         fprintf(out, "# 截断: 是（已达 %d 行 / %d 字节上限）\n", DIAG_MAX_LINES, DIAG_MAX_BYTES);
     fprintf(out, "# 脱敏: 账号与凭据 -> ***；门户查询参数 -> ?<REDACTED>；"
-                 "IP -> a.b.x.x；12 位数字 -> ***\n");
+                 "IP -> a.b.x.x；MAC -> xx-xx-xx-xx-xx-xx；12 位数字 -> ***\n");
     fprintf(out, "# --------------------------------------------------------\n");
 
     {
@@ -1610,6 +1850,15 @@ static int run_diagnose(const Config *cfg, int minutes, const char *around, cons
         }
     }
     free(lines);
+    if (syslog_n > 0) {
+        int k;
+        fprintf(out, "# ---- 系统日志（logread / 指定文件）----\n");
+        for (k = 0; k < syslog_n; ++k) {
+            fprintf(out, "%s\n", syslog_lines[k]);
+            free(syslog_lines[k]);
+        }
+    }
+    free(syslog_lines);
     if (truncated) fprintf(out, "# （输出已截断，仅保留前 %d 行）\n", n);
 
     if (out != stdout) fclose(out);
@@ -1629,6 +1878,8 @@ static void usage(void) {
         "  --minutes=N       --diagnose 的时间窗（分钟，默认 15）\n"
         "  --around=时间     --diagnose 取该时刻前后各 2 分钟（\"YYYY-MM-DD HH:MM:SS\"）\n"
         "  --out=文件        --diagnose 写入文件（默认 stdout，权限 600）\n"
+        "  --fallback=目录   --diagnose 的回退日志目录（默认 /tmp/cnkrouter）\n"
+        "  --syslog-file=文件 --diagnose 用指定的 logread 输出替代系统日志（测试/特殊部署）\n"
         "  --user=<账号>      覆盖配置里的账号\n"
         "  --pass=<密码>      覆盖配置里的密码\n"
         "  --verbose         输出调试日志\n"
@@ -1647,6 +1898,8 @@ int main(int argc, char **argv) {
     int diag_minutes = 15;
     const char *diag_around = "";
     const char *diag_out = "";
+    const char *diag_fallback = "";
+    const char *diag_syslog_file = "";
     int i, rc;
     char err[160];
 
@@ -1667,6 +1920,8 @@ int main(int argc, char **argv) {
         else if (strncmp(a, "--minutes=", 10) == 0) diag_minutes = atoi(a + 10);
         else if (strncmp(a, "--around=", 9) == 0) diag_around = a + 9;
         else if (strncmp(a, "--out=", 6) == 0) diag_out = a + 6;
+        else if (strncmp(a, "--fallback=", 11) == 0) diag_fallback = a + 11;
+        else if (strncmp(a, "--syslog-file=", 14) == 0) diag_syslog_file = a + 14;
         else if (strncmp(a, "--user=", 7) == 0) user = a + 7;
         else if (strncmp(a, "--pass=", 7) == 0) pass = a + 7;
         else if (strcmp(a, "--verbose") == 0) cfg.log_level = LOG_DBG;
@@ -1698,7 +1953,8 @@ int main(int argc, char **argv) {
     if (mode == 1) log_init(cfg.log_level, cfg.log_dir);
     else           log_init(cfg.log_level, NULL);
 
-    if (mode == 6) return run_diagnose(&cfg, diag_minutes, diag_around, diag_out);
+    if (mode == 6) return run_diagnose(&cfg, diag_minutes, diag_around, diag_out,
+                                       diag_fallback, diag_syslog_file);
 
     if (!cfg.username[0]) {
         log_write(LOG_ERR, "配置里没有账号（username=），请编辑 %s", config_path);

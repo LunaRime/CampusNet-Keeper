@@ -3,7 +3,7 @@
 """cnkrouter --diagnose 的行为回归（D1）。
 
 验四件事：时间窗过滤、跨午夜、来源缺失要标明、超限要截断，以及**输出必须已脱敏**。
-全部用合成日志，在临时目录里跑，不碰任何真实日志。
+全部用合成日志，主/回退日志都放在临时目录（--fallback 注入），不碰任何真实日志。
 
 用法：python3 tests/test_diag.py <cnkrouter 路径>
 """
@@ -16,6 +16,12 @@ import time
 
 PASS = 0
 FAIL = 0
+# 本次测试自己的回退目录（main 里指向临时目录）；绝不使用运行时的 /tmp/cnkrouter
+FALLBACK = ""
+# 默认用空 syslog 文件隔离系统日志；需要测采集时在 extra 里覆盖 --syslog-file=
+SYSLOG_FILE = ""
+# 运行时回退目录：只做只读快照，用于断言测试没删服务日志
+SERVICE_FALLBACK = os.path.join("/tmp", "cnkrouter")
 
 
 def check(cond, name):
@@ -43,8 +49,23 @@ def write_log(path, lines):
             f.write(line + "\n")
 
 
+def snapshot_dir(path):
+    """只读快照：文件相对路径集合；目录不存在返回 None。
+
+    测试绝不创建/清理这个目录，只在运行前后比对，确认服务日志没被删。
+    """
+    if not os.path.isdir(path):
+        return None
+    names = set()
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            names.add(os.path.relpath(os.path.join(root, name), path))
+    return names
+
+
 def run(exe, conf, out, *extra):
-    cmd = [exe, "--config=" + conf, "--diagnose", "--out=" + out] + list(extra)
+    cmd = [exe, "--config=" + conf, "--diagnose", "--out=" + out,
+           "--fallback=" + FALLBACK, "--syslog-file=" + SYSLOG_FILE] + list(extra)
     p = subprocess.run(cmd, capture_output=True, text=True)
     body = ""
     if os.path.exists(out):
@@ -54,12 +75,21 @@ def run(exe, conf, out, *extra):
 
 
 def main():
+    global FALLBACK, SYSLOG_FILE
     exe = sys.argv[1] if len(sys.argv) > 1 else "./build/cnkrouter"
-    # 回退目录是硬编码的 /tmp/cnkrouter：先清掉，免得读到别的用例的残留
-    shutil.rmtree("/tmp/cnkrouter", ignore_errors=True)
+    src = open(__file__, encoding="utf-8").read()
+    bad = ("rmtree(" + repr(SERVICE_FALLBACK) in src or
+           'rmtree("' + SERVICE_FALLBACK + '"' in src or
+           "rmtree(" + "SERVICE_FALLBACK" in src)
+    check(not bad, "测试源码不含删除运行时回退目录的调用")
+    service_before = snapshot_dir(SERVICE_FALLBACK)
 
     tmp = tempfile.mkdtemp(prefix="cnk_diag_")
     logs = os.path.join(tmp, "logs")
+    FALLBACK = os.path.join(tmp, "fallback")
+    os.makedirs(FALLBACK, exist_ok=True)
+    SYSLOG_FILE = os.path.join(tmp, "syslog-empty.log")
+    open(SYSLOG_FILE, "w").close()
     conf = os.path.join(tmp, "cnkrouter.conf")
     out = os.path.join(tmp, "out.log")
     with open(conf, "w", encoding="utf-8") as f:
@@ -132,6 +162,36 @@ def main():
     p, body = run(exe, conf, out)
     check("十六分钟前" not in body, "默认 15 分钟：16 分钟前被排除")
     check("十四分钟前" in body, "默认 15 分钟：14 分钟前保留")
+
+    print("== 系统日志来源 ==")
+    syslog = os.path.join(tmp, "syslog.log")
+    write_log(syslog, [
+        ts(now - 60) + " user.info cnkrouter[1]: SYSLOG-INSIDE password=secret",
+        ts(now - 3600) + " user.info cnkrouter[1]: SYSLOG-OUTSIDE",
+    ])
+    p, body = run(exe, conf, out, "--syslog-file=" + syslog)
+    check("SYSLOG-INSIDE" in body, "系统日志已采集")
+    check("SYSLOG-OUTSIDE" not in body, "系统日志按时间窗过滤")
+    check("password=***" in body, "系统日志也脱敏")
+    check("# 系统日志:" in body and "已采集" in body, "头部标明系统日志已采集")
+
+    p, body = run(exe, conf, out,
+                  "--syslog-file=" + os.path.join(tmp, "no-syslog.log"))
+    check(p.returncode == 0, "系统日志缺失时仍正常退出")
+    check("# 系统日志: 未采集" in body, "系统日志缺失要明确提示")
+    check("# 警告: 系统日志未采集" in body, "系统日志缺失不能当完整")
+
+    print("== 回退目录可注入 ==")
+    fb_path = os.path.join(FALLBACK, ymd(now) + ".log")
+    write_log(fb_path, [ts(now - 60) + " [INFO] FALLBACK-MARKER-ONLY"])
+    p, body = run(exe, conf, out)
+    check("FALLBACK-MARKER-ONLY" in body, "--fallback 指向的目录被读取")
+    os.remove(fb_path)
+
+    service_after = snapshot_dir(SERVICE_FALLBACK)
+    if service_before is not None:
+        check(service_after is not None and service_before <= service_after,
+              "运行时回退目录未被测试删除（原有 %d 个文件仍在）" % len(service_before))
 
     shutil.rmtree(tmp, ignore_errors=True)
     print()
