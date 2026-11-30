@@ -27,8 +27,14 @@
   python docs/evidence/audit_redaction.py --file a.log [b.txt ...]
       指定导出文件审计：显式检查**要分享出去的文件**（脱敏诊断、日志片段）。
       这一档不做白名单豁免（只放过日期串与 0.0.0.0），命中即报。
+      显式列出的文件不存在的、不是普通文件的、不可读的、位于排除目录的，
+      **一律按失败处理**——静默跳过会让"审计通过"变成假绿。
 
-退出码：0=通过；1=有待复核项。
+输出只报**类型与位置**（`路径:行:列 类型`），不打印命中的原始值：
+审计结果本身经常贴进 issue / CI 日志，打印原值等于二次泄漏。
+文件级问题（不存在 / 不可读 / 二进制）行列为 `0:0`。
+
+退出码：0=通过；1=有待复核项或显式指定的文件不可审计；2=用法错误。
 """
 import os
 import re
@@ -120,28 +126,34 @@ def is_text(data):
     return b"\x00" not in data[:8192]
 
 
+def finding_at(data, kind, offset):
+    """命中项只保留类型与位置（行/列从 1 起，列按字节计）。"""
+    last_nl = data.rfind(b"\n", 0, offset)
+    return (kind, data.count(b"\n", 0, offset) + 1, offset - last_nl)
+
+
 def scan_evidence(data):
     """docs/evidence/ 的原有四类模式。"""
     findings = []
     for m in RE_HEX12.finditer(data):
         t = m.group(1).decode()
         if t.lower() not in SAFE_HEX12:
-            findings.append(("hex12", t))
+            findings.append(finding_at(data, "hex12", m.start(1)))
     for m in RE_HEX8.finditer(data):
         t = m.group(1).decode()
         if t.lower() in SAFE_HEX8:
             continue
         if t.isdigit() and looks_like_date8(t):
             continue  # 公开日期串
-        findings.append(("hex8", t))
+        findings.append(finding_at(data, "hex8", m.start(1)))
     for m in RE_QUAD.finditer(data):
         t = m.group().decode()
         if t not in SAFE_QUADS:
-            findings.append(("quad", t))
+            findings.append(finding_at(data, "quad", m.start()))
     for m in RE_NUM12.finditer(data):
         t = m.group(1).decode()
         if t not in SAFE_NUM12:
-            findings.append(("num12", t))
+            findings.append(finding_at(data, "num12", m.start(1)))
     return findings
 
 
@@ -154,26 +166,35 @@ def scan_repo_text(data):
             continue
         if looks_like_date8(t):
             continue
-        findings.append(("student-ish", t))
+        findings.append(finding_at(data, "student-ish", m.start(1)))
     for m in RE_MAC.finditer(data):
         t = m.group(1).decode()
         if t.lower() in SAFE_MACS:
             continue
-        findings.append(("mac", t))
+        findings.append(finding_at(data, "mac", m.start(1)))
     for m in RE_PRIVATE_QUAD.finditer(data):
         t = m.group().decode()
         if t in SAFE_QUADS or not is_private_quad(t):
             continue
-        findings.append(("private-ip", t))
+        findings.append(finding_at(data, "private-ip", m.start()))
     return findings
 
 
 def rel_posix(path):
-    return os.path.relpath(path, REPO_ROOT).replace(os.sep, "/")
+    try:
+        rel = os.path.relpath(path, REPO_ROOT)
+    except ValueError:          # Windows 跨盘符：relpath 直接抛异常
+        rel = path
+    return rel.replace(os.sep, "/")
 
 
 def skip(path):
-    rel = os.path.relpath(path, REPO_ROOT)
+    try:
+        rel = os.path.relpath(path, REPO_ROOT)
+    except ValueError:
+        return False            # 仓库外，排除目录不适用
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return False            # 仓库外的绝对路径不能被 "build" 等同名目录误伤
     return any(part in SKIP_DIRS for part in rel.split(os.sep))
 
 
@@ -202,26 +223,47 @@ def scan_export_strict(data):
     """
     findings = []
     for m in RE_SECRET_PAIR.finditer(data):
-        findings.append(("secret", m.group(0).decode("utf-8", "replace")))
+        findings.append(finding_at(data, "secret", m.start()))
     for m in RE_STUDENTISH.finditer(data):
         t = m.group(1).decode()
         if not looks_like_date8(t):
-            findings.append(("student-ish", t))
+            findings.append(finding_at(data, "student-ish", m.start(1)))
     for m in RE_NUM12.finditer(data):
         t = m.group(1).decode()
         if not looks_like_date8(t):
-            findings.append(("num12", t))
+            findings.append(finding_at(data, "num12", m.start(1)))
     for m in RE_MAC.finditer(data):
-        findings.append(("mac", m.group(1).decode()))
+        findings.append(finding_at(data, "mac", m.start(1)))
     for m in RE_PRIVATE_QUAD.finditer(data):
         t = m.group().decode()
         if t != "0.0.0.0" and is_private_quad(t):
-            findings.append(("private-ip", t))
+            findings.append(finding_at(data, "private-ip", m.start()))
     return findings
+
+
+def emit(rel, kind, line=0, col=0, note=""):
+    """只输出路径、行/列与类型；note 必须是固定文案，不能拼接命中值。"""
+    print("%s:%d:%d %s%s" % (rel, line, col, kind, (" " + note) if note else ""))
+
+
+def load_target(path):
+    """显式指定文件的严格读取。返回 (data, kind, 原因)，data=None 即不可审计。"""
+    if not os.path.exists(path):
+        return None, "missing", "显式指定的文件不存在"
+    if not os.path.isfile(path):
+        return None, "not-a-file", "显式指定的路径不是普通文件"
+    if skip(path):
+        return None, "skipped", "位于审计排除目录，未扫描"
+    try:
+        with open(path, "rb") as f:
+            return f.read(), "", ""
+    except OSError as exc:
+        return None, "unreadable", "无法读取（%s）" % (exc.strerror or "IO 错误")
 
 
 def main(argv):
     total = 0
+    blocked = 0
 
     if "--file" in argv:
         i = argv.index("--file")
@@ -236,43 +278,66 @@ def main(argv):
         mode = "tracked"
 
     for path, rel in targets:
-        if not os.path.isfile(path) or skip(path):
-            continue
-        data = open(path, "rb").read()
+        if mode == "export":
+            data, kind, why = load_target(path)
+            if data is None:
+                emit(rel, kind, 0, 0, why)
+                blocked += 1
+                continue
+        else:
+            if not os.path.isfile(path) or skip(path):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                data = None
+            if data is None:
+                continue
 
         if mode == "export":
             if not is_text(data):
-                print("%-44s %-6s %s" % (rel, "binary", "导出文件必须是文本；图片请人工看图"))
-                total += 1
+                emit(rel, "binary", 0, 0, "导出文件必须是文本；图片请人工看图")
+                blocked += 1
                 continue
-            for kind, token in scan_export_strict(data):
-                print("%-44s %-6s %s" % (rel, kind, token))
+            for kind, line, col in scan_export_strict(data):
+                emit(rel, kind, line, col)
                 total += 1
             continue
 
         # 提交内容审计：B) 资产清单 A) 内容扫描（原有两段）
         if rel.lower().endswith(ASSET_SUFFIXES):
             if rel not in SAFE_ASSETS:
-                print("%-44s %-6s %s" % (rel, "asset", "未登记资产：请人工看图确认无真实数据后加入 SAFE_ASSETS"))
+                emit(rel, "asset", 0, 0,
+                     "未登记资产：请人工看图确认无真实数据后加入 SAFE_ASSETS")
                 total += 1
             continue
 
         if rel == SELF_PATH:
             continue
         if rel.startswith("docs/evidence/"):
-            for kind, token in scan_evidence(data):
-                print("%-44s %-6s %s" % (rel, kind, token))
+            for kind, line, col in scan_evidence(data):
+                emit(rel, kind, line, col)
                 total += 1
         if is_text(data):
-            for kind, token in scan_repo_text(data):
-                print("%-44s %-6s %s" % (rel, kind, token))
+            for kind, line, col in scan_repo_text(data):
+                emit(rel, kind, line, col)
                 total += 1
 
     print("-" * 60)
     scope = "指定导出文件" if mode == "export" else "提交内容（git 跟踪 + 未忽略的新增）"
+    if blocked:
+        print("[%s] 不可审计 %d 项：显式指定的文件必须存在、是普通文件、可读且未被排除。"
+              % (scope, blocked))
     if total:
-        print("[%s] 待人工复核 %d 项：判定为占位符/公开值则放行，否则先修复再提交。" % (scope, total))
-        print("⚠ 图片类命中是「未登记资产」：文本模式看不见图里的内容，必须逐张打开确认。")
+        if mode == "export":
+            print("[%s] 待人工复核 %d 项：逐项确认不是真实值再分享，否则先修复。"
+                  % (scope, total))
+        else:
+            print("[%s] 待人工复核 %d 项：判定为占位符/公开值则放行，否则先修复再提交。"
+                  % (scope, total))
+            print("⚠ 图片类命中是「未登记资产」：文本模式看不见图里的内容，必须逐张打开确认。")
+    if total or blocked:
         return 1
     print("[%s] 通过：未发现待复核项。" % scope)
     return 0

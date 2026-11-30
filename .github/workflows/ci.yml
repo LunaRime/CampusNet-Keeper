@@ -84,6 +84,9 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: '1'
         run: |
+          # 先验审计脚本自身：--file 不存在必须非零退、命中项不得回显原值
+          python docs/evidence/test_audit_redaction.py
+          if ($LASTEXITCODE -ne 0) { Write-Error "审计脚本行为回归失败"; exit 1 }
           python docs/evidence/audit_redaction.py
           if ($LASTEXITCODE -ne 0) { Write-Error "证据文件未通过脱敏审计"; exit 1 }
 
@@ -239,6 +242,15 @@ jobs:
             exit 1
           fi
           echo "版本戳已核对：git $COMMIT"
+
+      - name: 诊断导出与日志隔离回归（host 构建 + 合成日志）
+        # 交叉产物跑不了；用 runner 的 gcc 编一份 host 版本，喂合成日志。
+        # test_diag 必须用 --fallback 指向临时目录，不能读写 /tmp/cnkrouter。
+        run: |
+          cd router
+          make OUT=build-host
+          python3 tests/test_diag.py build-host/cnkrouter
+          python3 tests/test_diag_redaction.py build-host/cnkrouter
 
       - name: 构建 .ipk 并按安装清单验收
         # 2026-11-24 R1：以前这里只编裸二进制，packaging Makefile 到底装了哪些文件、
