@@ -16,7 +16,7 @@
     长日志行自动换行，避免「外层 + 内层 + 横向」三条滚动条互相抢空间。
   -->
   <Border Classes="console" Padding="14">
-    <Grid RowDefinitions="Auto,Auto,*">
+    <Grid RowDefinitions="Auto,Auto,Auto,*">
       <!-- 标题 + 操作 -->
       <Grid Grid.Row="0" Margin="0,0,0,10">
         <Grid.ColumnDefinitions>
@@ -39,14 +39,35 @@
                   ToolTip.Tip="复制当前筛选结果（不含被过滤掉的行）"/>
           <Button Classes="outline compact" Content="导出诊断日志"
                   Command="{Binding ExportDiagnosticsCommand}"
-                  ToolTip.Tip="最近 15 分钟，先脱敏再落盘：不含账号/凭据/门户参数/真实地址，也不含配置文件与门户原始回包"/>
+                  ToolTip.Tip="默认最近 15 分钟，勾选故障时刻后取前后各 2 分钟；先脱敏再落盘"/>
+          <Button Classes="outline compact" Content="打开导出目录"
+                  Command="{Binding OpenDiagnosticsFolderCommand}"
+                  ToolTip.Tip="打开最近一次诊断导出的目录（还没有导出时打开默认 diagnostics 目录）"/>
           <Button Classes="outline compact" Content="打开日志目录"
                   Command="{Binding OpenLogFolderCommand}"/>
         </StackPanel>
       </Grid>
 
+      <!-- 诊断导出时间窗：默认最近 15 分钟；勾选后按故障时刻前后各 2 分钟 -->
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10"
+                  VerticalAlignment="Center">
+        <CheckBox Content="按故障时刻（前后各 2 分钟）"
+                  IsChecked="{Binding DiagUseAround}"
+                  ToolTip.Tip="不勾选=最近 15 分钟；勾选后由守护进程取该时刻前后各 2 分钟"/>
+        <TextBox Width="190" Text="{Binding DiagAroundText}"
+                 IsEnabled="{Binding DiagUseAround}"
+                 Watermark="YYYY-MM-DD HH:MM:SS"/>
+        <Button Classes="outline compact" Content="现在"
+                Command="{Binding SetDiagAroundNowCommand}"
+                IsEnabled="{Binding DiagUseAround}"
+                ToolTip.Tip="把故障时刻填为当前本地时间"/>
+        <TextBlock Classes="caption" VerticalAlignment="Center"
+                   Text="不勾选=最近 15 分钟"
+                   Foreground="{DynamicResource CnkTextMuted}"/>
+      </StackPanel>
+
       <!-- 搜索 / 级别 / 跟随 -->
-      <Grid Grid.Row="1" Margin="0,0,0,10">
+      <Grid Grid.Row="2" Margin="0,0,0,10">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*" MinWidth="0"/>
           <ColumnDefinition Width="Auto"/>
@@ -64,7 +85,7 @@
                   ToolTip.Tip="关闭后新日志不再自动滚到底（方便往回翻）"/>
       </Grid>
 
-      <ScrollViewer x:Name="LogScroll" Grid.Row="2" MinHeight="160"
+      <ScrollViewer x:Name="LogScroll" Grid.Row="3" MinHeight="160"
                     HorizontalScrollBarVisibility="Disabled"
                     VerticalScrollBarVisibility="Auto">
         <SelectableTextBlock x:Name="LogTextBlock" Classes="logtext"

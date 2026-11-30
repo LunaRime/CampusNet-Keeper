@@ -87,6 +87,27 @@ public partial class MainViewModel : ObservableObject
 
     public bool HasProbeTestResult => !string.IsNullOrEmpty(ProbeTestResult);
 
+    /// <summary>诊断导出：true = 按故障时刻前后各 2 分钟，false = 最近 15 分钟。</summary>
+    [ObservableProperty] private bool _diagUseAround;
+
+    /// <summary>故障时刻（YYYY-MM-DD HH:MM:SS，本地时间）。勾选按故障时刻时使用。</summary>
+    [ObservableProperty] private string _diagAroundText = "";
+
+    /// <summary>最近一次诊断导出文件；「打开导出目录」据此定位。</summary>
+    [ObservableProperty] private string _lastDiagExportPath = "";
+
+    public bool HasDiagExport => !string.IsNullOrEmpty(LastDiagExportPath);
+
+    partial void OnDiagUseAroundChanged(bool value)
+    {
+        // 勾选时给一个可用默认值，用户仍可改成故障发生的时刻。
+        if (value && string.IsNullOrWhiteSpace(DiagAroundText))
+            DiagAroundText = DateTime.Now.ToString(DiagRequest.TimeFormat);
+    }
+
+    partial void OnLastDiagExportPathChanged(string value) =>
+        OnPropertyChanged(nameof(HasDiagExport));
+
     // ---- 四段链路（W3）：每段只认本轮证据，没证据就是「未知」 ----
     [ObservableProperty] private bool _localOk;
     [ObservableProperty] private bool _localFail;
@@ -148,6 +169,11 @@ public partial class MainViewModel : ObservableObject
     public static string LogDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "CampusNet-Keeper", "logs");
+
+    /// <summary>诊断导出目录（与 C++ AppDataSubDir("diagnostics") 同路径）。</summary>
+    public static string DiagnosticsDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "CampusNet-Keeper", "diagnostics");
 
     public MainViewModel() : this(new IpcClient()) { }
 
@@ -807,8 +833,8 @@ public partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// 日志页「导出诊断日志」（D1）：最近 15 分钟，守护进程侧**先脱敏再落盘**，
-    /// 这里只负责把落盘路径与行数报给用户。
+    /// 日志页「导出诊断日志」（D1）：默认最近 15 分钟；勾选故障时刻后取前后各 2 分钟。
+    /// 守护进程侧**先脱敏再落盘**，这里只负责把落盘路径与行数报给用户。
     /// </summary>
     [RelayCommand]
     private async Task ExportDiagnosticsAsync()
@@ -819,11 +845,19 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
-        OperationResult = "正在导出诊断日志（最近 15 分钟）…";
+        if (!DiagRequest.TryBuild(DiagUseAround, DiagAroundText,
+                                  out var args, out var inputError))
+        {
+            OperationResult = inputError;
+            return;
+        }
+
+        OperationResult = DiagUseAround
+            ? "正在导出诊断日志（故障时刻前后各 2 分钟）…"
+            : "正在导出诊断日志（最近 15 分钟）…";
         try
         {
-            var resp = await _ipc.SendAsync("export_diagnostics",
-                                            new JsonObject { ["minutes"] = 15 });
+            var resp = await _ipc.SendAsync("export_diagnostics", args);
             if (resp?["ok"]?.GetValue<bool>() != true)
             {
                 OperationResult = resp?["error"]?.GetValue<string>() ?? "导出诊断日志失败";
@@ -836,6 +870,7 @@ public partial class MainViewModel : ObservableObject
             var truncated = d?["truncated"]?.GetValue<bool>() == true;
             var missing = (d?["missing"] as JsonArray)?.Count ?? 0;
 
+            LastDiagExportPath = path;
             OperationResult = $"已导出 {lines} 行{(truncated ? "（已截断）" : "")}：" +
                               $"{path}{(missing > 0 ? $"（有 {missing} 天无日志文件）" : "")}";
         }
@@ -845,13 +880,63 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    /// <summary>「故障时刻」的快捷填充：当前本地时间（用户可再改）。</summary>
+    [RelayCommand]
+    private void SetDiagAroundNow() =>
+        DiagAroundText = DateTime.Now.ToString(DiagRequest.TimeFormat);
+
     /// <summary>
-    /// 高级设置的「测试探测地址」：**只探测**，不认证、不保存（W5）。
-    /// 显示的"目标"是守护进程实际请求的那个地址 —— 主地址不可用时会是备用地址，
-    /// 不让用户以为配置里的主地址在正常工作。
+    /// 「打开导出目录」：有最近一次导出就选中该文件，否则打开默认 diagnostics 目录。
     /// </summary>
     [RelayCommand]
-    private async Task TestProbeAsync()
+    private void OpenDiagnosticsFolder()
+    {
+        try
+        {
+            var path = LastDiagExportPath;
+            var dir = !string.IsNullOrEmpty(path) && File.Exists(path)
+                ? Path.GetDirectoryName(path) ?? DiagnosticsDirectory
+                : DiagnosticsDirectory;
+            Directory.CreateDirectory(dir);
+            var argument = !string.IsNullOrEmpty(path) && File.Exists(path)
+                ? $"/select,\"{path}\""
+                : $"\"{dir}\"";
+            Process.Start(new ProcessStartInfo("explorer.exe", argument)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            OperationResult = "打开导出目录失败：" + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 高级设置的「测试探测地址」：**默认测输入框里的地址（即使尚未保存）**。
+    /// 只探测，不认证、不保存；探测在守护后台跑，界面轮询结果，不会卡在 3 秒 IPC 超时。
+    /// </summary>
+    [RelayCommand]
+    private Task TestProbeAsync()
+    {
+        var url = ProbeUrl?.Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            OperationResult = "请先填写探测地址；或使用「测试已保存的主备策略」";
+            return Task.CompletedTask;
+        }
+        return StartProbeTestAsync(url, saved: false, "输入框地址（未保存）");
+    }
+
+    /// <summary>
+    /// 「测试已保存的主备策略」：用磁盘上的配置跑主地址 → 备用回退。
+    /// 与输入框测试刻意分开：用户改了地址但没保存时，这里测的仍是已保存的配置。
+    /// </summary>
+    [RelayCommand]
+    private Task TestSavedProbeAsync() =>
+        StartProbeTestAsync(url: null, saved: true, "已保存的主备策略");
+
+    private async Task StartProbeTestAsync(string? url, bool saved, string mode)
     {
         if (!DaemonRunning)
         {
@@ -859,40 +944,119 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
-        OperationResult = "正在测试探测地址…";
+        ProbeTestResult = "";
+        OperationResult = "正在测试探测地址…（后台，不阻塞状态和日志）";
         try
         {
-            var resp = await _ipc.SendAsync("probe_target", new JsonObject());
+            var args = ProbeRequest.BuildArgs(url, saved);
+
+            var resp = await _ipc.SendAsync("probe_target_async", args, _pollCts.Token);
             if (resp?["ok"]?.GetValue<bool>() != true)
             {
-                OperationResult = resp?["error"]?.GetValue<string>() ?? "测试探测地址失败";
+                OperationResult = resp?["error"]?.GetValue<string>() ?? "启动探测失败";
                 return;
             }
 
             var d = resp["data"];
-            var url = d?["url"]?.GetValue<string>() ?? "—";
-            var usedFallback = d?["used_fallback"]?.GetValue<bool>() == true;
-            var ms = d?["elapsed_ms"]?.GetValue<int>() ?? 0;
-            var state = d?["state"]?.GetValue<string>() ?? "unknown";
-            var message = d?["message"]?.GetValue<string>() ?? "";
-
-            var stateText = state switch
+            var jobId = d?["job"]?.GetValue<long>() ?? 0;
+            if (jobId <= 0)
             {
-                "online" => "在线（能访问探测页）",
-                "portal" => "需要认证（被门户拦截）",
-                "offline" => "不可用",
-                _ => "未知",
-            };
+                OperationResult = "启动探测失败（没有返回任务号）";
+                return;
+            }
 
-            ProbeTestResult = $"目标：{url}{(usedFallback ? "（备用地址）" : "")}\n" +
-                              $"结果：{stateText} · {ms} ms\n" +
-                              $"说明：{message}";
-            OperationResult = "探测完成（未认证、未保存）";
+            var done = await WaitProbeJobAsync(jobId);
+            if (done is not null) ShowProbeResult(done, mode);
+        }
+        catch (OperationCanceledException)
+        {
+            OperationResult = "探测已取消";
         }
         catch (IpcException ex)
         {
             OperationResult = ex.Message;
         }
+        catch (Exception ex)
+        {
+            // 兜住契约外的响应形状：探测失败只该显示错误，不该把界面带崩
+            OperationResult = "测试探测地址失败：" + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 轮询后台任务。每次请求毫秒级返回；慢的是守护的后台线程，不是这条 IPC 连接。
+    /// 单次读超时仍是默认 3 秒，但不会把整轮探测卡在第一次请求上。
+    /// </summary>
+    private async Task<JsonNode?> WaitProbeJobAsync(long jobId)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(90);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                await Task.Delay(250, _pollCts.Token);
+                var resp = await _ipc.SendAsync("probe_target_result",
+                                                new JsonObject { ["job"] = jobId },
+                                                _pollCts.Token);
+                if (resp?["ok"]?.GetValue<bool>() != true)
+                {
+                    OperationResult = resp?["error"]?.GetValue<string>() ?? "查询探测结果失败";
+                    return null;
+                }
+
+                var d = resp["data"];
+                if (d?["stale"]?.GetValue<bool>() == true)
+                {
+                    OperationResult = "探测任务已被新的请求替换，请重试";
+                    return null;
+                }
+                if (d?["running"]?.GetValue<bool>() != true) return d;
+            }
+            catch (OperationCanceledException)
+            {
+                OperationResult = "探测已取消";
+                return null;
+            }
+            catch (IpcException ex)
+            {
+                OperationResult = ex.Message;
+                return null;
+            }
+        }
+
+        OperationResult = "探测超时（后台仍在跑，稍后重试）";
+        return null;
+    }
+
+    private void ShowProbeResult(JsonNode? d, string mode)
+    {
+        if (d?["ok"]?.GetValue<bool>() != true)
+        {
+            OperationResult = d?["error"]?.GetValue<string>() ?? "测试探测地址失败";
+            return;
+        }
+
+        var data = d["data"];
+        var url = data?["url"]?.GetValue<string>() ?? "—";
+        var usedFallback = data?["used_fallback"]?.GetValue<bool>() == true;
+        var ms = data?["elapsed_ms"]?.GetValue<int>() ?? 0;
+        var state = data?["state"]?.GetValue<string>() ?? "unknown";
+        var message = data?["message"]?.GetValue<string>() ?? "";
+
+        var stateText = state switch
+        {
+            "online" => "在线（能访问探测页）",
+            "portal" => "需要认证（被门户拦截）",
+            "body_mismatch" => "正文不符（非明确门户，不触发登录）",
+            "offline" => "不可用",
+            _ => "未知",
+        };
+
+        ProbeTestResult = $"模式：{mode}\n" +
+                          $"目标：{url}{(usedFallback ? "（备用地址）" : "")}\n" +
+                          $"结果：{stateText} · {ms} ms\n" +
+                          $"说明：{message}";
+        OperationResult = "探测完成（未认证、未保存）";
     }
 
     /// <summary>

@@ -69,6 +69,28 @@ Check(baseline.ProbeIntervalSeconds == 30 &&
       string.Join(",", baseline.RetryBackoffSeconds) == "5,10",
       "基线本身未被修改（下次保存仍以服务器值为底）");
 
+Console.WriteLine("== 测试探测地址：默认输入框地址，另测已保存策略 ==");
+var probeArgs = ProbeRequest.BuildArgs("http://new.example.invalid/generate_204", saved: false);
+Check(probeArgs["saved"]?.GetValue<bool>() == false, "默认测试不标记 saved");
+Check(probeArgs["url"]?.GetValue<string>() == "http://new.example.invalid/generate_204",
+      "默认测试带上输入框地址（未保存也生效）");
+var savedProbeArgs = ProbeRequest.BuildArgs("http://ignored.invalid/", saved: true);
+Check(savedProbeArgs["saved"]?.GetValue<bool>() == true, "「已保存策略」显式 saved=true");
+Check(!savedProbeArgs.ContainsKey("url"), "「已保存策略」不带输入框地址");
+
+Console.WriteLine("== 诊断导出：默认 15 分钟 / 故障时刻前后 2 分钟 ==");
+Check(DiagRequest.TryBuild(false, null, out var diagArgs, out _), "默认导出参数可构造");
+Check(diagArgs["minutes"]?.GetValue<int>() == 15, "默认导出最近 15 分钟");
+Check(!diagArgs.ContainsKey("around"), "默认导出不带 around");
+Check(DiagRequest.TryBuild(true, "2026-11-30 12:00:00", out var aroundArgs, out _),
+      "合法故障时刻可构造");
+Check(aroundArgs["around"]?.GetValue<string>() == "2026-11-30 12:00:00",
+      "故障时刻按 around 发送");
+Check(!aroundArgs.ContainsKey("minutes"), "故障时刻模式不带 minutes");
+Check(!DiagRequest.TryBuild(true, "2026/11/30 12:00", out _, out var diagError),
+      "非法故障时刻被拒绝");
+Check(diagError.Contains("YYYY-MM-DD"), "非法故障时刻给出格式提示");
+
 Console.WriteLine("== 密码规则（UI 不接触已存密码）==");
 var p = Profile.Create("x", "http://a/", "u", "auto", "campus", "");
 p.HasPassword = true;
