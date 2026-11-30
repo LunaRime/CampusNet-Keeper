@@ -22,7 +22,8 @@ int BudgetMs(const Settings& s) {
 }
 
 // 能连上并且给出了结论（在线，或明确被门户拦截）就算"可用"。
-// 只有 Offline/Unknown 才算不可用 —— 这时候才值得去试备用。
+// 只有 Offline / Unknown / BodyMismatch 才算不可用 —— 后者是「200 但正文
+// 既不符合预期也没有门户指纹」，必须继续尝试备用，不能当明确门户。
 bool Usable(NetState st) {
     return st == NetState::Online || st == NetState::PortalDetected;
 }

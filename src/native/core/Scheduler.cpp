@@ -33,6 +33,7 @@ const char* NetStateName(NetState s) {
         case NetState::Online:         return "online";
         case NetState::PortalDetected: return "portal";
         case NetState::Offline:        return "offline";
+        case NetState::BodyMismatch:   return "body_mismatch";
         default:                       return "unknown";
     }
 }
@@ -218,9 +219,23 @@ struct Scheduler::Impl {
     }
 
     void ApplySetConfig(const AppConfig& c) {
+        bool probe_cfg_changed = false;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
+            // 只认「探测相关」字段：改密码/账号等无关配置不该把备用状态清掉，
+            // 否则用户每保存一次都要多等一次主地址超时。
+            probe_cfg_changed = cfg.settings.probe_url != c.settings.probe_url ||
+                                cfg.settings.probe_expect != c.settings.probe_expect ||
+                                cfg.settings.probe_timeout_seconds !=
+                                    c.settings.probe_timeout_seconds;
             cfg = c;
+        }
+        if (probe_cfg_changed) {
+            // 换了探测基准：上一轮的备用「沿用」不再成立，下一轮必须从新主地址开始。
+            fallback.Reset();
+            last_probe_url.clear();
+            last_probe_mode = 0;
+            last_logged_probe_state = -1;   // 强制下一轮把新目标的结论写进日志
         }
         stop_retrying = false;
         session_stuck = false;
@@ -449,6 +464,12 @@ struct Scheduler::Impl {
             total_auth_attempts = 0;
             consecutive_auth_failures = 0;
             backoff_index = 0;
+            // 换了网：上一轮「暂时沿用备用」的前提（主地址在本网络不可用）已经变了。
+            // 必须清掉，下一轮从主地址开始 —— 否则可能最多 5 分钟才回试主地址。
+            // 地址通告可能比真实换网频繁；宁可多试一次主地址，也不能沿用错网的备用。
+            fallback.Reset();
+            last_probe_url.clear();
+            last_probe_mode = 0;
             // 地址/网关/ARP 一定变了，下一轮探测重算；AC 复核也重置（换了网就该立刻问一次）
             local_ip.clear();
             local_route = LocalRoute{};
@@ -507,10 +528,12 @@ void Scheduler::Impl::DoProbe() {
     // 探测结论只在「状态变化」时记 INFO：出问题时能一眼看出是"根本没网"还是"被劫持"。
     // 2026-10-26 的事故就是缺这一行——日志里只有"网络变更事件"和"连接恢复"，
     // 中间 8 分钟既没网也连不上门户，事后完全看不出当时探测到的是什么。
-    // 额外规则：持续故障（offline/unknown）时，message 变化也要记——
+    // 额外规则：持续故障（offline/unknown/body_mismatch）时，message 变化也要记——
     // "DNS 失败"变"连接超时"是故障层次迁移，只按状态去重会把它吞掉。
     const bool state_changed = (int)pr.state != last_logged_probe_state;
-    const bool faulting = pr.state == NetState::Offline || pr.state == NetState::Unknown;
+    const bool faulting = pr.state == NetState::Offline ||
+                          pr.state == NetState::Unknown ||
+                          pr.state == NetState::BodyMismatch;
     const bool fault_msg_changed = faulting && pr.message != last_logged_fault_message;
 
     // 门户地址：日志判读、本机地址/网关、AC 复核都走同一个口径
@@ -605,6 +628,15 @@ void Scheduler::Impl::DoProbe() {
         state = RunState::Disconnected;
         message = pr.message;
         ScheduleNext(3);  // 快速重探，改善恢复延迟
+        return;
+    }
+
+    if (pr.state == NetState::BodyMismatch) {
+        // 200 但正文既不符合预期、也没有门户指纹：这是「不可用」，不是门户证据。
+        // 不触发登录，走快速重探；如果备用地址可用，ProbePlan 已经在同一轮切过去了。
+        state = RunState::Disconnected;
+        message = pr.message;
+        ScheduleNext(3);
         return;
     }
 
@@ -777,6 +809,8 @@ void Scheduler::Stop() {
 void Scheduler::Tick() { impl_->Tick(); }
 
 void Scheduler::SetFallbackOverride(const ProbeTarget& fb) { impl_->fallback_override = fb; }
+
+ProbeTarget Scheduler::FallbackOverrideSnapshot() const { return impl_->fallback_override; }
 
 ProbeOutcome Scheduler::ProbeNowWithFallback(const Settings& s) const {
     FallbackState scratch;   // 一次性：测试探测不能改变守护的回退节奏

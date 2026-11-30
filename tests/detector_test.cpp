@@ -143,3 +143,25 @@ TEST_CASE("VendorName 与 VendorFromString 互逆") {
     CHECK(cnk::VendorFromString("auto") == cnk::Vendor::Unknown);
     CHECK(cnk::VendorFromString("garbage") == cnk::Vendor::Unknown);
 }
+
+TEST_CASE("正文指纹：Server 头不能把普通错误页算成门户") {
+    cnk::HttpResponse r;
+    r.server = "DrcomServer1.0";   // 最强规则，但只凭 Server 不能算「正文明确门户」
+    r.body = "<html><body>502 Bad Gateway</body></html>";
+    CHECK(cnk::DetectVendor(r) == cnk::Vendor::Drcom);
+    CHECK_FALSE(cnk::BodyHasPortalFingerprint(r));
+}
+
+TEST_CASE("正文指纹：Dr.COM 门户页与通用登录表单都算明确门户") {
+    cnk::HttpResponse drcom;
+    drcom.server = "nginx";        // 不靠 Server 头
+    drcom.body = "<!--Dr.COMWebLoginID_0.htm-->";
+    CHECK(cnk::BodyHasPortalFingerprint(drcom));
+
+    cnk::HttpResponse generic;
+    generic.body = "<form action=\"/doLogin\" method=\"post\">"
+                   "<input type=\"text\" name=\"username\">"
+                   "<input type=\"password\" name=\"password\">"
+                   "</form>";
+    CHECK(cnk::BodyHasPortalFingerprint(generic));
+}

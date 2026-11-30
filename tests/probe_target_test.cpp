@@ -98,7 +98,7 @@ TEST_CASE("无 visit_blacklist 时解析返回 false") {
 TEST_CASE("DefaultProbeTarget 返回内置默认值") {
     // 2026-11-10 迁移 router 端真机实证：苹果探测页在本网被 DNS 劫持，
     // 且上游 DNS 就是 AC；改用实测 204 / 0.038s / 无重定向的 hicloud generate_204。
-    // expect 留空：204 走三层判定，200 无标识时判 PortalDetected。
+    // expect 留空：204 走三层判定，200 无标识时判 BodyMismatch（不按门户处理）。
     auto t = cnk::DefaultProbeTarget();
     CHECK(t.url == "http://connectivitycheck.platform.hicloud.com/generate_204");
     CHECK(t.expect.empty());

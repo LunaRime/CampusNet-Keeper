@@ -11,6 +11,12 @@ enum class Vendor { Unknown, Drcom, Eportal, Srun, Huawei };
 // 解码为 UTF-8 后再匹配中文指纹。
 Vendor DetectVendor(const HttpResponse& resp);
 
+// 仅按**正文**判断是否携带门户指纹（忽略 Server 头与 URL）。
+// 用途：200 响应正文不匹配预期标识时，区分「明确门户」与「普通错误页」。
+// 不能直接用 DetectVendor —— 它的最强规则是 Server 含 DrcomServer，会把同一
+// 服务器返回的任何 200 错误页都判成门户，从而挡住备用地址尝试。
+bool BodyHasPortalFingerprint(const HttpResponse& resp);
+
 const char* VendorName(Vendor v);
 Vendor VendorFromString(const std::string& s);
 

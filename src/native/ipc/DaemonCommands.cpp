@@ -18,8 +18,12 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace cnk {
@@ -50,6 +54,141 @@ std::string StrArg(const nlohmann::json& j, const char* key) {
     const auto& v = j[key];
     if (!v.is_string()) return {};
     return v.get<std::string>();
+}
+
+// 取布尔参数：缺键/类型不符返回默认值。与 StrArg 同理，不用 value()，它会在类型
+// 不匹配时抛异常 —— 这里是服务线程，异常逃出去会杀进程。
+bool BoolArg(const nlohmann::json& j, const char* key, bool def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const auto& v = j[key];
+    return v.is_boolean() ? v.get<bool>() : def;
+}
+
+// 探测状态 → 界面字符串。BodyMismatch 单独给出，界面不能把它显示成
+// 「被门户拦截」——那会误导用户以为需要去门户登录。
+const char* ProbeStateName(NetState st) {
+    switch (st) {
+        case NetState::Online:         return "online";
+        case NetState::PortalDetected: return "portal";
+        case NetState::Offline:        return "offline";
+        case NetState::BodyMismatch:   return "body_mismatch";
+        default:                       return "unknown";
+    }
+}
+
+// 探测结果 → 界面 JSON。同步 probe_target 与后台任务共用，避免两处字段漂移。
+nlohmann::json ProbeDataJson(const ProbeOutcome& po) {
+    nlohmann::json d;
+    d["url"] = po.used_url;
+    d["state"] = ProbeStateName(po.result.state);
+    d["message"] = po.result.message;
+    d["status"] = po.result.response.status;
+    d["elapsed_ms"] = po.total_ms;
+    d["used_fallback"] = po.used_fallback;
+    d["all_failed"] = po.all_failed;
+    if (po.attempts.size() > 1 || po.used_fallback) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& at : po.attempts) {
+            arr.push_back({
+                {"url", at.url},
+                {"fallback", at.fallback},
+                {"elapsed_ms", at.elapsed_ms},
+                {"status", at.result.response.status},
+                {"state", ProbeStateName(at.result.state)},
+            });
+        }
+        d["attempts"] = arr;
+    }
+    return d;
+}
+
+// 「测试探测地址」后台任务：IPC 线程只负责启动/查询，网络等待在独立线程里。
+// 否则一个 6 秒的主地址超时会把单线程 PipeServer 钉死，状态/日志请求全部排队。
+struct ProbeJobState {
+    std::mutex mu;
+    std::uint64_t next_id = 1;
+    std::uint64_t id = 0;
+    bool running = false;
+    bool ok = false;
+    nlohmann::json data = nlohmann::json::object();
+    std::string error;
+};
+
+std::shared_ptr<ProbeJobState> ProbeJobStore() {
+    static auto store = std::make_shared<ProbeJobState>();
+    return store;
+}
+
+IpcResponse StartProbeJob(const IpcRequest& req, const std::shared_ptr<ProbeJobState>& st,
+                          const Settings& settings, bool saved, const std::string& want,
+                          const ProbeTarget& fallback) {
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->running) {
+            // 只允许一个后台探测：并发探测既浪费带宽，也会让界面把两次结果对错号。
+            return Fail(req, "已有探测在跑，请等它结束后再试");
+        }
+        id = st->next_id++;
+        st->id = id;
+        st->running = true;
+        st->ok = false;
+        st->data = nlohmann::json::object();
+        st->error.clear();
+    }
+
+    LogInfo(saved ? "界面开始后台测试已保存的主备策略"
+                  : "界面开始后台测试探测地址：" + want);
+
+    // 线程只持有 settings 的副本，不碰 Scheduler/配置对象 —— 界面关掉或守护重启
+    // 都不会留下悬空引用；任务结果通过共享状态回传。
+    try {
+        std::thread([st, id, settings, saved, want, fallback]() mutable {
+            std::string error;
+            nlohmann::json data = nlohmann::json::object();
+            try {
+                ProbeOutcome po;
+                if (saved) {
+                    FallbackState scratch;   // 一次性：不改守护的「暂时沿用备用」状态
+                    po = fallback.url.empty()
+                             ? ProbeWithFallback(settings, scratch)
+                             : ProbeWithFallbackUsing(settings, scratch, fallback);
+                } else {
+                    po = ProbeSingle(settings, want, settings.probe_expect);
+                }
+                data = ProbeDataJson(po);
+                LogInfo("界面后台探测完成：" + po.used_url + "（" +
+                        std::to_string(po.total_ms) + "ms，" +
+                        (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") + "）");
+            } catch (const std::exception& e) {
+                error = std::string("探测异常：") + e.what();
+            } catch (...) {
+                error = "探测异常";
+            }
+
+            std::lock_guard<std::mutex> lk(st->mu);
+            if (st->id != id) return;   // 被更新的任务替换：丢弃旧结果
+            st->running = false;
+            st->ok = error.empty();
+            st->error = std::move(error);
+            st->data = std::move(data);
+        }).detach();
+    } catch (const std::exception& e) {
+        // 线程都起不来（资源耗尽）：必须把 running 复位，否则后续探测永远被拒。
+        std::string msg = std::string("启动探测线程失败：") + e.what();
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->id == id) {
+            st->running = false;
+            st->ok = false;
+            st->error = msg;
+        }
+        return Fail(req, msg);
+    }
+
+    nlohmann::json d;
+    d["running"] = true;
+    d["job"] = id;
+    return Ok(req, d.dump());
 }
 
 // 分层证据的三种取值。⚠ -1 必须是 "unknown"，不能顺手写成 "ok"：
@@ -156,36 +295,55 @@ static IpcResponse HandleImpl(const IpcRequest& req, Scheduler& sch,
             ? sch.ProbeNowWithFallback(cfg.settings)
             : ProbeSingle(cfg.settings, want, cfg.settings.probe_expect);
 
-        nlohmann::json d;
-        d["url"] = po.used_url;
-        d["state"] = po.result.state == NetState::Online    ? "online"
-                     : po.result.state == NetState::Offline ? "offline"
-                     : po.result.state == NetState::PortalDetected ? "portal"
-                                                                   : "unknown";
-        d["message"] = po.result.message;
-        d["status"] = po.result.response.status;
-        d["elapsed_ms"] = po.total_ms;
-        d["used_fallback"] = po.used_fallback;
-        d["all_failed"] = po.all_failed;
-        if (po.attempts.size() > 1 || po.used_fallback) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& at : po.attempts) {
-                arr.push_back({
-                    {"url", at.url},
-                    {"fallback", at.fallback},
-                    {"elapsed_ms", at.elapsed_ms},
-                    {"status", at.result.response.status},
-                    {"state", at.result.state == NetState::Online    ? "online"
-                              : at.result.state == NetState::Offline ? "offline"
-                              : at.result.state == NetState::PortalDetected ? "portal"
-                                                                            : "unknown"},
-                });
-            }
-            d["attempts"] = arr;
-        }
+        const nlohmann::json d = ProbeDataJson(po);
         LogInfo("界面测试了探测地址：" + po.used_url + "（" +
                 std::to_string(po.total_ms) + "ms，" +
                 (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") + "）");
+        return Ok(req, d.dump());
+    }
+
+    if (req.cmd == "probe_target_async") {
+        // 后台探测：立即返回 job id，界面轮询 probe_target_result。
+        // 网络等待不在 IPC 线程上，探测期间 get_status / get_log_tail 不会被堵住。
+        const nlohmann::json a = nlohmann::json::parse(req.args_json, nullptr, false);
+        const std::string want = StrArg(a, "url");
+        // 默认：给了 url 就测这个地址；没给就按已保存的主备策略。
+        // saved=true 可显式要求「已保存的主备策略」，此时忽略 url。
+        const bool saved = BoolArg(a, "saved", want.empty());
+        if (!saved && want.empty()) return Fail(req, "探测地址为空");
+
+        AppConfig cfg;
+        std::string err;
+        if (!load(cfg, err)) return Fail(req, "读取配置失败：" + err);
+
+        // 备用地址覆盖值只在测试/诊断用；启动前快照，后台线程不碰 Scheduler。
+        const ProbeTarget fb = sch.FallbackOverrideSnapshot();
+        return StartProbeJob(req, ProbeJobStore(), cfg.settings, saved, want, fb);
+    }
+
+    if (req.cmd == "probe_target_result") {
+        // 后台探测的查询端点：只拷共享状态，毫秒级返回，不等待网络。
+        const nlohmann::json a = nlohmann::json::parse(req.args_json, nullptr, false);
+        std::uint64_t want_id = 0;
+        if (a.is_object() && a.contains("job") && a["job"].is_number_integer()) {
+            const long long n = a["job"].get<long long>();
+            if (n > 0) want_id = static_cast<std::uint64_t>(n);
+        }
+
+        const auto st = ProbeJobStore();
+        std::lock_guard<std::mutex> lk(st->mu);
+        nlohmann::json d;
+        d["job"] = st->id;
+        d["running"] = st->running;
+        if (want_id != 0 && want_id != st->id) {
+            d["stale"] = true;
+            return Ok(req, d.dump());
+        }
+        if (st->id != 0 && !st->running) {
+            d["ok"] = st->ok;
+            if (st->ok) d["data"] = st->data;
+            else d["error"] = st->error.empty() ? "探测失败" : st->error;
+        }
         return Ok(req, d.dump());
     }
 

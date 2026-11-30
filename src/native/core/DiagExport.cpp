@@ -214,7 +214,7 @@ DiagResult ExportDiagnostics(const std::string& log_dir, const std::string& out_
     if (r.truncated)
         out << "# 截断: 是（已达 " << kMaxLines << " 行 / " << kMaxBytes << " 字节上限）\n";
     out << "# 脱敏: 账号与凭据 → ***；门户查询参数 → ?<已脱敏>；"
-           "IP → a.b.x.x；MAC 与 12 位数字 → ***\n";
+           "IP → a.b.x.x；MAC → xx-xx-xx-xx-xx-xx；12 位数字 → ***\n";
     out << "# " << std::string(56, '-') << "\n";
 
     size_t bytes = 0;

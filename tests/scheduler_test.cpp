@@ -65,6 +65,27 @@ TEST_CASE("AC 说不在线时，探测页成功也判离线（DNS 劫持假在�
     srv.Stop();
 }
 
+TEST_CASE("普通 200 正文不符判不可用，不触发登录") {
+    cnk::SimServer srv;
+    std::string err;
+    REQUIRE(srv.Start(cnk::SimOptions{}, err));
+
+    cnk::AppConfig cfg = MakeConfig(srv.BaseUrl(), "u", "p");
+    cfg.settings.probe_url = srv.BaseUrl() + "/big_ncsi.txt";  // 200，无门户指纹
+    cfg.settings.probe_expect = "Microsoft NCSI";
+    cnk::Scheduler sch(cfg);
+    // 备用也指向一个普通 200 页：两个都不匹配，结论应是「不可用」而非门户
+    sch.SetFallbackOverride({srv.BaseUrl() + "/ncsi.txt", ""});
+
+    sch.ForceReconnect();
+    sch.Tick();
+
+    CHECK(srv.LoginCount() == 0);   // 绝不能拿账号去撞登录
+    CHECK(sch.State() == cnk::RunState::Disconnected);
+    CHECK(sch.LastMessage().find("正文") != std::string::npos);
+    srv.Stop();
+}
+
 TEST_CASE("被劫持且凭据正确时自动登录并恢复在线") {
     cnk::SimServer srv;
     cnk::SimOptions o;

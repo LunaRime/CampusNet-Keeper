@@ -7,7 +7,9 @@
 
 namespace cnk {
 
-enum class NetState { Unknown, Online, PortalDetected, Offline };
+// BodyMismatch 专门表示「HTTP 200 但正文既不含预期标识、也不含门户指纹」：
+// 它不是明确的门户证据，不能触发登录，也不能阻止尝试备用地址。
+enum class NetState { Unknown, Online, PortalDetected, Offline, BodyMismatch };
 
 struct ProbeResult {
     NetState state = NetState::Unknown;
@@ -71,7 +73,7 @@ ProbeResult ProbeUntilOnline(const ProbeFn& probe, int attempts, int delay_ms) {
 }
 
 // 决策前的探测（是否要登录）：只有「离线」是模糊态——它可能只是一次超时——才重试；
-// Online / PortalDetected / Unknown 都是确定结论，立即返回（避免每个注销窗口都白等）。
+// Online / PortalDetected / BodyMismatch / Unknown 都是确定结论，立即返回。
 template <typename ProbeFn>
 ProbeResult ProbeUntilDecided(const ProbeFn& probe, int attempts, int delay_ms) {
     return ProbePoll(

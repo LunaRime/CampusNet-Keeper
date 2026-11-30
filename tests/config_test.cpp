@@ -8,7 +8,7 @@ TEST_CASE("默认探测地址必须是实测可达的地址（2026-11-10 迁移 
     // 演进：msftncsi 在本校园网直连 0/4 不可达 → 改 Apple 探测页；
     // 2026-11-09 路由器端真机发现 captive.apple.com 被 DNS 劫持（CNAME 到 CDN），
     // 且上游 DNS 就是 AC，黑洞时 200+Success 不能单独当在线证据 → 改 generate_204。
-    // expect 留空：204 走三层判定，200 无标识时 Probe.cpp 判 PortalDetected。
+    // expect 留空：204 走三层判定，200 无标识时判 BodyMismatch（不按门户处理）。
     cnk::Settings s;
     CHECK(s.probe_url == "http://connectivitycheck.platform.hicloud.com/generate_204");
     CHECK(s.probe_expect.empty());

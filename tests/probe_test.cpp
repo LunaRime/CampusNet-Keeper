@@ -111,14 +111,15 @@ TEST_CASE("204 判定为在线") {
     srv.Stop();
 }
 
-TEST_CASE("含预期标识但正文超长时判为劫持（长度启发式）") {
+TEST_CASE("含预期标识但正文超长且无门户指纹时判正文不符") {
     cnk::SimServer srv;
     std::string err;
     REQUIRE(srv.Start(cnk::SimOptions{}, err));
 
     auto s = MakeSettings(srv.BaseUrl() + "/big_ncsi.txt", "Microsoft NCSI");
     auto r = cnk::ProbeOnce(s);
-    CHECK(r.state == cnk::NetState::PortalDetected);
+    // 只是「长度异常」，正文没有门户指纹：不能当明确门户，应允许尝试备用。
+    CHECK(r.state == cnk::NetState::BodyMismatch);
     srv.Stop();
 }
 
@@ -137,14 +138,28 @@ TEST_CASE("4xx/5xx 不判门户劫持，避免拿账号反复撞登录") {
     srv.Stop();
 }
 
-TEST_CASE("正文不匹配时判定为 Portal 劫持") {
+TEST_CASE("正文不匹配但含门户指纹时判为明确门户") {
     cnk::SimServer srv;
     std::string err;
     REQUIRE(srv.Start(cnk::SimOptions{}, err));
 
+    // 门户首页带 Dr.COM 指纹：这是明确门户，不是普通错误页。
     auto s = MakeSettings(srv.BaseUrl() + "/", "Microsoft NCSI");
     auto r = cnk::ProbeOnce(s);
     CHECK(r.state == cnk::NetState::PortalDetected);
+    srv.Stop();
+}
+
+TEST_CASE("普通 200 错误页（无门户指纹）判正文不符，不判门户") {
+    cnk::SimServer srv;
+    std::string err;
+    REQUIRE(srv.Start(cnk::SimOptions{}, err));
+
+    // /ncsi.txt 是 200 正常页，但期望的标识不在正文里；它没有任何门户指纹。
+    auto s = MakeSettings(srv.BaseUrl() + "/ncsi.txt", "definitely-not-there");
+    auto r = cnk::ProbeOnce(s);
+    CHECK(r.state == cnk::NetState::BodyMismatch);
+    CHECK(r.state != cnk::NetState::PortalDetected);
     srv.Stop();
 }
 
@@ -169,15 +184,20 @@ TEST_CASE("超时判定为离线") {
     srv.Stop();
 }
 
-TEST_CASE("未配置预期标识时 200 判为劫持（无法确认内容）") {
+TEST_CASE("未配置预期标识：含门户指纹判明确门户，普通页判正文不符") {
     cnk::SimServer srv;
     std::string err;
     REQUIRE(srv.Start(cnk::SimOptions{}, err));
 
+    // 门户首页（带 Dr.COM 指纹）即使没有 expect 也是明确门户
     auto s = MakeSettings(srv.BaseUrl() + "/", "");
     auto r = cnk::ProbeOnce(s);
-    // expect 为空时任何 200 都算劫持（因为没有可匹配的标识）
     CHECK(r.state == cnk::NetState::PortalDetected);
+
+    // 普通 200 页没有 expect 可匹配、也没有门户指纹 → 正文不符，不是门户
+    auto s2 = MakeSettings(srv.BaseUrl() + "/ncsi.txt", "");
+    auto r2 = cnk::ProbeOnce(s2);
+    CHECK(r2.state == cnk::NetState::BodyMismatch);
     srv.Stop();
 }
 

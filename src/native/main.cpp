@@ -139,6 +139,7 @@ const char* StateText(cnk::NetState s) {
         case cnk::NetState::Online: return "在线";
         case cnk::NetState::Offline: return "离线";
         case cnk::NetState::PortalDetected: return "被劫持";
+        case cnk::NetState::BodyMismatch: return "正文不符（非明确门户）";
         case cnk::NetState::Unknown: return "未配置探测地址";
     }
     return "未知";
@@ -186,7 +187,8 @@ int RunProbeNow(cnk::AppConfig& cfg) {
         PrintLine("实际目标: " + last_url + (last_fb ? "（备用地址）" : "（主地址）"));
     if (last_ms > 0) PrintLine("整轮耗时: " + std::to_string(last_ms) + " ms");
     const char* names[] = {"Unknown", "Online（网络正常）",
-                           "PortalDetected（被 Portal 劫持）", "Offline（无连接）"};
+                           "PortalDetected（被 Portal 劫持）", "Offline（无连接）",
+                           "BodyMismatch（正文不符，非明确门户）"};
     PrintLine(std::string("结果: ") + names[(int)r.state]);
     PrintLine("说明: " + r.message);
     if (tries > 1)
@@ -269,7 +271,8 @@ int RunDetect(cnk::AppConfig& cfg) {
             probe.probe_url = t.url;
             probe.probe_expect = t.expect;
             const cnk::ProbeResult vr = cnk::ProbeOnce(probe);
-            if (vr.state == cnk::NetState::Offline) {
+            if (vr.state == cnk::NetState::Offline ||
+                vr.state == cnk::NetState::BodyMismatch) {
                 const cnk::ProbeTarget def = cnk::DefaultProbeTarget();
                 PrintLine("  实测不通（" + vr.message + "）→ 不要采用，改用内置地址: " + def.url);
             } else {

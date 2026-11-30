@@ -1,4 +1,5 @@
 #include "core/Probe.h"
+#include "auth/Detector.h"
 #include "core/Encoding.h"
 #include "core/Url.h"
 #include <cctype>
@@ -53,6 +54,7 @@ ProbeResult ProbeOnce(const Settings& s) {
 
 ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
                         const std::string& expect, int timeout_ms) {
+    (void)s;   // 目前只用 url/expect/timeout；保留 Settings 形参以匹配调用契约
     ProbeResult r;
     if (url.empty()) {
         r.state = NetState::Unknown;
@@ -116,9 +118,23 @@ ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
             r.message = "正文匹配预期标识";
             return r;
         }
-        r.state = NetState::PortalDetected;
-        r.message = has_expect ? "正文长度异常（" + std::to_string(body.size()) + " 字节）"
-                               : "正文不含预期标识，疑似 Portal 劫持";
+
+        // 200 正文不符时，只有**正文指纹**能证明这是明确门户。
+        // 不能拿 Server 头/URL 当证据：同一台服务器返回的普通错误页也可能带
+        // DrcomServer 头，旧逻辑就是这样把「普通 200 错误页」当成门户，从而
+        // 不再尝试备用地址、还可能拿账号去撞登录。
+        if (BodyHasPortalFingerprint(r.response)) {
+            r.state = NetState::PortalDetected;
+            r.message = too_long ? "正文超长但含门户指纹，判为明确门户"
+                                 : "正文不含预期标识但含门户指纹，判为明确门户";
+            return r;
+        }
+
+        r.state = NetState::BodyMismatch;
+        r.message = has_expect
+            ? "正文长度异常（" + std::to_string(body.size()) +
+                  " 字节）且未识别出门户指纹，不按门户处理"
+            : "正文不含预期标识且未识别出门户指纹，不按门户处理";
         return r;
     }
 

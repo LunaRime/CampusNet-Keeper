@@ -65,6 +65,25 @@ Vendor DetectVendor(const HttpResponse& resp) {
     return Vendor::Unknown;
 }
 
+bool BodyHasPortalFingerprint(const HttpResponse& resp) {
+    // 复用 DetectVendor 的正文规则，但清掉 Server 与 URL：
+    // 否则同一服务器返回的普通 200 错误页也会被 Server: DrcomServer 判成门户。
+    HttpResponse body_only = resp;
+    body_only.server.clear();
+    body_only.effective_url.clear();
+    if (DetectVendor(body_only) != Vendor::Unknown) return true;
+
+    // 通用表单门户：厂商指纹刻意中性（generic 模拟器/真实兜底页），
+    // 但「form + password + username/userid」本身已是明确的登录页证据。
+    const std::string body = DecodeBody(resp);
+    const bool form = ContainsCI(body, "<form");
+    const bool password = ContainsCI(body, "type=\"password\"") ||
+                          ContainsCI(body, "type='password'");
+    const bool account = ContainsCI(body, "username") ||
+                         ContainsCI(body, "userid");
+    return form && password && account;
+}
+
 const char* VendorName(Vendor v) {
     switch (v) {
         case Vendor::Drcom:   return "drcom";

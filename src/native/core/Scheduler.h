@@ -111,6 +111,9 @@ public:
     /// 生产上备用地址由 PickFallbackTarget() 按"必须与主地址异域"挑选。
     void SetFallbackOverride(const ProbeTarget& fb);
 
+    /// 取当前备用地址覆盖值（后台探测线程启动前快照，避免跨线程读 impl_）。
+    ProbeTarget FallbackOverrideSnapshot() const;
+
     /// 按给定设置做一次带回退的探测，**不影响**守护的"暂时沿用备用"状态。
     /// 「测试探测地址」用它；日常守护走 Tick 内部的路径。
     ProbeOutcome ProbeNowWithFallback(const Settings& s) const;
