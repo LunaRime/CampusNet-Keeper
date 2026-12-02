@@ -51,7 +51,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/net.c \
 		$(PKG_BUILD_DIR)/portal.c \
 		$(PKG_BUILD_DIR)/main.c \
-		$(TARGET_LDFLAGS)
+		$(TARGET_LDFLAGS) -static
 	$(STRIP) $(PKG_BUILD_DIR)/cnkrouter
 endef
 

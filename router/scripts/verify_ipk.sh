@@ -59,6 +59,27 @@ ipk_check() {
         return 1
     fi
 
+    # 路由器包必须是真静态 ELF：只查 DT_NEEDED 不够，带 PT_INTERP 的程序
+    # 仍会依赖目标固件上的动态加载器。OpenWrt sstrip 后 section header 可能
+    # 不完整，readelf 会在 stderr 告警；program/dynamic header 仍可读。
+    command -v readelf >/dev/null 2>&1 || {
+        echo "!! 缺少 readelf，无法检查二进制链接方式"
+        return 1
+    }
+    elf=$(mktemp) || return 1
+    trap 'rm -f "$elf"' EXIT
+    tar -xzOf "$ipk" ./data.tar.gz 2>/dev/null |
+        tar -xzOf - ./usr/bin/cnkrouter > "$elf" || return 1
+    if readelf -l -W "$elf" 2>/dev/null | grep -q ' INTERP '; then
+        echo "!! cnkrouter 带动态加载器 PT_INTERP，不是静态 ELF"
+        return 1
+    fi
+    if readelf -d -W "$elf" 2>/dev/null | grep -q '(NEEDED)'; then
+        echo "!! cnkrouter 仍有 DT_NEEDED 共享库依赖"
+        return 1
+    fi
+    echo "静态链接检查通过：无 PT_INTERP / DT_NEEDED"
+
     actual=$(tar -xzOf "$ipk" ./data.tar.gz 2>/dev/null \
         | tar -tvzf - 2>/dev/null \
         | awk '$1 ~ /^d/ { next } { sub(/^\.\//, "", $6); printf "%s|%s\n", $6, substr($1, 2) }' \
