@@ -136,11 +136,6 @@ void SleepInterruptible(DWORD ms, Pred still_running) {
 std::string PipeNameForCurrentUser() {
     std::wstring name = L"\\\\.\\pipe\\";
     name += Utf8ToWide(kPipeName);
-    const std::wstring sid = CurrentUserSidString();
-    if (!sid.empty()) {
-        name += L".";
-        name += sid;
-    }
     return WideToUtf8(name);
 }
 

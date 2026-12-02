@@ -240,10 +240,8 @@ std::string UniqueTestPipeName() {
 }
 }  // namespace
 
-TEST_CASE("IPC 管道名限定当前用户") {
-    const std::string user_pipe = cnk::PipeNameForCurrentUser();
-    CHECK(user_pipe.rfind("\\\\.\\pipe\\CampusNetKeeper.", 0) == 0);
-    CHECK(user_pipe.find("S-1-") != std::string::npos);  // 含当前用户 SID
+TEST_CASE("IPC 管道名为固定基名（不含用户信息）") {
+    CHECK(cnk::PipeNameForCurrentUser() == "\\\\.\\pipe\\CampusNetKeeper");
 }
 
 TEST_CASE("IPC 往返：请求进、响应出，且可连续服务多个连接") {

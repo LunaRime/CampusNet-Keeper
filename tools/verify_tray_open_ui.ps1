@@ -135,11 +135,10 @@ try {
     Check (-not $daemon.HasExited) '守护进程仍在运行'
 
     # 不只看"进程还在"，还要它能应答：关窗后 IPC 仍应正常（真的还在工作）
-    $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     $pingOk = $false
     try {
         $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
-            '.', "CampusNetKeeper.$sid", [System.IO.Pipes.PipeDirection]::InOut)
+            '.', 'CampusNetKeeper', [System.IO.Pipes.PipeDirection]::InOut)
         $pipe.Connect(3000)
         $writer = [System.IO.StreamWriter]::new($pipe, [System.Text.UTF8Encoding]::new($false))
         $writer.NewLine = "`n"

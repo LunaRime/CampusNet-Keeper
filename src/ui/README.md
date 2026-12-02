@@ -70,8 +70,7 @@ dotnet run --project src/ui/ContractCheck -c Release # 终端 2：契约自检
 ## 目标框架
 
 `net10.0-windows`。计划原文写的是 `net9.0-windows`，但本机**只有 .NET SDK 10.0.401**
-（无 .NET 9 运行时），故改用 net10；`-windows` 后缀是计划本身的选择，也让 `WindowsIdentity`
-可用（管道名需要当前用户 SID）。
+（无 .NET 9 运行时），故改用 net10；`-windows` 后缀是计划本身的选择。
 
 ## 构建产物位置
 

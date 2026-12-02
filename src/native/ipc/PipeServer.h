@@ -7,10 +7,10 @@
 
 namespace cnk {
 
-// 当前用户的完整管道路径：`\\.\pipe\CampusNetKeeper.<用户 SID>`。
-// 多用户机器上按 SID 隔离（不占用 Global\ 命名空间）。
+// 完整管道路径：`\\.\pipe\CampusNetKeeper`（固定名，不含用户信息）。
+// 多用户机器上的隔离由管道 ACL 保证（只授予当前用户 SID），不靠名字区分。
 // 客户端必须用同一规则拼名；C# 侧等价写法：
-//     @"\\.\pipe\CampusNetKeeper." + WindowsIdentity.GetCurrent().User.Value
+//     @"\\.\pipe\CampusNetKeeper"
 std::string PipeNameForCurrentUser();
 
 // 命名管道 IPC 服务端（Windows 专用）。

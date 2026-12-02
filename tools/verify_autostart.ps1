@@ -146,9 +146,8 @@ public static extern bool IsWindowVisible(System.IntPtr h);
     return @($script:wins)
 }
 function Send-Ipc([string]$json, [int]$timeoutMs = 8000) {
-    $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
-        '.', "CampusNetKeeper.$sid", [System.IO.Pipes.PipeDirection]::InOut)
+        '.', 'CampusNetKeeper', [System.IO.Pipes.PipeDirection]::InOut)
     try {
         $pipe.Connect(3000)
         $writer = [System.IO.StreamWriter]::new($pipe, [System.Text.UTF8Encoding]::new($false))
