@@ -28,6 +28,8 @@ procd_open_instance() { :; }
 procd_set_param() { :; }
 procd_close_instance() { :; }
 procd_add_reload_trigger() { :; }
+SIGNAL_ARGS=
+procd_send_signal() { SIGNAL_ARGS="$1|$2|$3"; }
 
 CNK_CONF_DIR="$TMP"
 export CNK_CONF_DIR
@@ -92,6 +94,17 @@ STUB_enabled=1
 STUB_password=reject-me
 if render_config; then bad "预检失败应拒绝渲染"; else ok "预检失败拒绝渲染"; fi
 [ "$(cat "$CONF")" = "$BEFORE" ] && ok "预检失败未改旧配置" || bad "预检失败改坏旧配置"
+
+# 6) reload 通过 procd 定向给守护实例发 HUP，不能用 pidof 误伤 init 脚本自身
+STUB_password=secret
+SIGNAL_ARGS=
+if reload_service; then ok "合法配置 reload 成功"; else bad "合法配置 reload 失败"; fi
+[ "$SIGNAL_ARGS" = 'cnkrouter||HUP' ] && ok "仅向 procd 守护实例发送 HUP" || bad "reload 未通过 procd 定向发 HUP"
+
+STUB_password=reject-me
+SIGNAL_ARGS=
+if reload_service; then bad "预检失败的 reload 应拒绝"; else ok "预检失败的 reload 被拒绝"; fi
+[ -z "$SIGNAL_ARGS" ] && ok "预检失败未发送 HUP" || bad "预检失败仍发送了 HUP"
 
 echo
 if [ "$fail" -eq 0 ]; then

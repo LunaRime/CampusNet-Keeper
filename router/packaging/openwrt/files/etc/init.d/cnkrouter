@@ -141,8 +141,9 @@ reload_service() {
 	# 渲染失败（坏 UCI / 写不进去）时**不发 SIGHUP**：进程继续用手上的旧配置，
 	# 退避与停止状态也不动（2026-11-24 R2）。发了信号反而会让它去读坏文件。
 	render_config || return 1
-	pidof cnkrouter >/dev/null 2>&1 && kill -HUP $(pidof cnkrouter)
-	return 0
+	# pidof cnkrouter 也会匹配正在执行的 /etc/init.d/cnkrouter 脚本，
+	# kill -HUP 会先把 reload 自己杀掉。由 procd 定向给服务实例发信号。
+	procd_send_signal cnkrouter "" HUP
 }
 
 service_triggers() {
