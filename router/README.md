@@ -145,12 +145,15 @@ logread -e cnkrouter -f
 持久盘不可用时自动回退 `/tmp/cnkrouter`（tmpfs，吃内存不吃 flash，且只写 INFO 及以上），
 并用 WARN 告知（每小时最多一条）。**不会往 overlay/flash 上找地方写**，不会把系统盘写满；
 两个目录都不可用时就只写系统日志，进程照常跑。
+守护进程每 5 分钟重试持久日志目录，恢复后自动回切并记录一条事件；故障期间写进 tmpfs 的历史文件不会搬运。
+配置路径位于 `/mnt/data` 时，先确认该目录是挂载点，避免磁盘缺席时把日志目录建到 overlay。
 
 ### 4. 验证
 
 ```sh
 cnkrouter --config=/var/etc/cnkrouter.conf --probe   # 0=在线 2=门户 3=离线
 cnkrouter --config=/var/etc/cnkrouter.conf --once    # 完整走一遍并复测
+cnkrouter --config=/var/etc/cnkrouter.conf --check-config  # 离线预检，不联网、不回显密码
 # 只读采集诊断日志（脱敏后输出；默认最近 15 分钟，也可 --around="2026-11-25 13:00:00" 取前后各 2 分钟）
 # 脱敏在写盘前完成：账号/凭据、门户参数、IP、MAC（含 ARP 快照 lladdr 与截断形态）、12 位数字
 cnkrouter --config=/var/etc/cnkrouter.conf --diagnose --minutes=15 --out=/tmp/diag.log

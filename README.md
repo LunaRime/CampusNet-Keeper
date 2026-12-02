@@ -40,6 +40,7 @@
 - **探测回退（W5）**：主地址遇到 DNS/连接失败、超时、**200 正文不符且无门户指纹**，或明确的非门户 4xx/5xx 时，同一轮再试一个**异域**备用（`detectportal.firefox.com` → `www.msftncsi.com` → hicloud，按本网可达性排）；主地址给出**明确门户证据**（异主机 3xx，或 200 正文含门户指纹/登录表单）时不会被备用覆盖成在线，探测失败只记录、不触发登录或注销。备用可用后 5 分钟内沿用（不再每轮先等一次主超时），**换网或修改探测地址/期望/超时会立即清空沿用状态**，下一轮先测主地址。自动切换**只影响运行时，不改写配置**；高级设置里的「测试探测地址」默认测**输入框里的地址（未保存也生效）**，另有「测试已保存的主备策略」；两者都只探测、不认证、不保存，探测在后台执行，不阻塞状态与日志请求。
 - **会话异常自愈**：「终端 IP 已在线 / inuse」判成功后复测；僵尸会话、账号被占会先注销再重登，连续 3 次无效即停手并提示去门户处理，不做无意义空转。
 - **网络感知**：`NotifyAddrChange` 监听地址变化，切网/睡眠唤醒立即探测；网关 ARP 状态写进 `get_status`，`ARP 未解析` 表示二层断，此时重试登录无效。
+- **重连控制可见**：概览页显示自动重连是否暂停、连续认证失败次数及停止重试状态，并可暂停或恢复；托盘菜单与界面读取同一守护状态。暂停时继续探测，手动「立即重连」仍可执行。
 - **退出留痕**：`last_exit.txt` 记录正常退出的来源（托盘菜单 / WM_CLOSE / 关机 / Ctrl+C），读不到且非首次会 WARN；排查「守护进程莫名消失」先看日志开头。
 - **构建戳**：`--version` 第一行 `CampusNet-Keeper 0.2.1`，第二行 `git <短哈希>, built <UTC 时间>`（CMake 注入），用于证明真机跑的是哪次产物。
 
@@ -99,7 +100,9 @@ v0.1.7 起界面**全面推倒重写**，设计真源是 `DESIGN.md` v2「现代
 
 **设计系统**：克制品牌蓝 `#2f6bff` 只用于主操作与选中态；明暗主题各 **47 个 `Cnk*` 令牌**（品牌浅底、语义浅底、两级 `BoxShadows`），控件圆角 8 / 卡片 12 / 大面 16，字体栈 `Segoe UI Variable → Microsoft YaHei UI`（中文回退必需）。色值只出现在 `Theme.Light/Dark.axaml`，控件样式全部集中在 `Controls.axaml`，视图只写结构与绑定。状态语义：离线用中性灰不用红，色永不单独承载含义。
 
-**分区导航是纯视图层状态**：`MainWindow.NavigateTo(tag)` 切 `IsVisible` 与 `Classes.active`，不新增 ViewModel 字段，IPC 契约与 `MainViewModel` / `ProfileViewModel` 的数据语义不变。所有控件都对应真实属性（6 种状态、6 种认证方式、密码三态、11 个命令）。
+**分区导航是纯视图层状态**：`MainWindow.NavigateTo(tag)` 切 `IsVisible` 与 `Classes.active`，不新增 ViewModel 字段；状态与命令通过现有 IPC 层传递。所有控件都对应真实属性（6 种状态、6 种认证方式、密码三态）。
+
+概览的「暂停自动重连 / 恢复自动重连」是运行时控制，重启守护后恢复默认自动重连；它不修改配置草稿。状态由守护进程下发，守护断开时界面清除旧状态。
 
 **密码三态**：`ok` 已保存 / `foreign` 来自其他电脑或账号（**保留原密文原样写回**，绝不因点一次保存删掉别人的密码）/ `none` 未设置。界面**永不读取已存明文**，只显示「已保存密码」状态；跨机迁移只走显式导出/导入（PBKDF2-SHA256 200k + AES-256-GCM），绝不使用 `CRYPTPROTECT_LOCAL_MACHINE`。保存 ≠ 能登录：当前档案没有密码时界面会明确提示用「测试登录」做一次真实认证验证。
 
@@ -125,9 +128,11 @@ v0.1.7 起界面**全面推倒重写**，设计真源是 `DESIGN.md` v2「现代
 
 **运维脚本**：`cnk-traffic` 用 nftables named counter 在 forward 链按 LAN IP 统计字节（cron `*/5`，日志保留 3 天）；`cnk-cleanup` 清旧日志（主日志 7 天；busybox `find` 没有 `-delete`，用 `-exec rm -f {} +`）。
 
+**日志恢复与配置预检**：持久日志目录不可用时回退到 tmpfs 或系统日志，每 5 分钟重试，数据盘恢复后自动回切；`/mnt/data` 未挂载时不会在 overlay 上创建默认日志目录。`cnkrouter --check-config --config=/var/etc/cnkrouter.conf` 可离线检查配置；OpenWrt 服务在覆盖活动配置前也会执行此预检。
+
 **防检测**（按需）：TTL 已统一为 64（`/usr/share/nftables.d/.../10-ttl.nft`，验证临时挂 `ip ttl != 64 log` 命中 0 才算过）；IPv6 未暴露；UA 维度未处理，需要 UA2F/UA3F；TCP 时间戳属进阶项。边界与升级判据见 `router/README.md` 第六节。
 
-**部署要点**：`build/.rput.py` 分块传 `/tmp`（无 sftp）→ 远程实跑 `--version` + `--selftest` → `mv` 替换（避开 `ETXTBSY`）→ `uci set` → **必须 `restart`**（`reload` 只发 SIGHUP，不重新渲染配置）。`SIGTERM` 不注销，换版不断网。`.gitattributes` 钉 `router/**`→LF（CRLF 会毁 init 脚本）。改默认值要同步 4 处：`config_defaults()`、UCI 模板、`init.d` 的 `config_get`、`.deploy_conf.py`。
+**部署要点**：`build/.rput.py` 分块传 `/tmp`（无 sftp）→ 远程实跑 `--version` + `--selftest` → `mv` 替换（避开 `ETXTBSY`）→ **换版执行 `restart`**；只改 UCI 配置可执行 `reload`，两者都会重新渲染并预检配置。`SIGTERM` 不注销，换版不断网。`.gitattributes` 钉 `router/**`→LF（CRLF 会毁 init 脚本）。改默认值要同步 4 处：`config_defaults()`、UCI 模板、`init.d` 的 `config_get`、`.deploy_conf.py`。
 
 **连通性检查 7 层**（命令均真机实测，见 `router/README.md` 第七节）：L0 链路 `ip neigh` / ping 网关、L1 DNS、L2 `wget -S | grep HTTP/`、L3 `chkstatus`、L4 MIUI/百度、L5 `cnkrouter --probe`、L6 日志与取证、L7 nft counter。busybox `wget -w` 是 `--wait` 不是 curl 的 `--write-out`，`-T 5` 才是超时。
 
