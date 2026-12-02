@@ -34,7 +34,8 @@ cp -r "$PKG" "$SDK/package/cnkrouter"
 # package/ 副本不带 .git，取不到提交哈希 —— 在这里从仓库取好，用环境变量
 # 传给 SDK 的 Build/Compile，让产物 `--version` 仍能对上是哪次提交编的。
 export CNK_GIT_COMMIT="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-echo "构建身份：git $CNK_GIT_COMMIT"
+export CNK_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "构建身份：git $CNK_GIT_COMMIT, built $CNK_BUILD_TIME"
 
 cd "$SDK"
 # 干净 SDK 没有可用的 .config 时，compile 会掉进交互式 menuconfig；无 TTY 直接失败
