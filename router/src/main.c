@@ -948,6 +948,27 @@ static int apply_reload(Config *c, int *bidx, int *total, int *stopped) {
     return 1;
 }
 
+/* 预检仅用于部署前检查，不触发网络请求，也不输出配置值。 */
+static int check_config(const Config *c) {
+    char scheme[8], host[CNK_HOST_MAX];
+    if (!c->username[0] || !c->password[0]) {
+        fprintf(stderr, "配置检查失败：username 和 password 必须填写\n");
+        return 4;
+    }
+    if (url_split(c->auth_url, scheme, sizeof scheme, host, sizeof host,
+                  NULL, 0, NULL, 0) != 0 || strcmp(scheme, "http") != 0) {
+        fprintf(stderr, "配置检查失败：auth_url 必须是有效的 http:// 地址\n");
+        return 4;
+    }
+    if (url_split(c->probe_url, scheme, sizeof scheme, host, sizeof host,
+                  NULL, 0, NULL, 0) != 0 || strcmp(scheme, "http") != 0) {
+        fprintf(stderr, "配置检查失败：probe_url 必须是有效的 http:// 地址\n");
+        return 4;
+    }
+    puts("配置检查通过");
+    return 0;
+}
+
 static int run_daemon(Config *c) {
     static const int backoff[] = {15, 30, 60, 120, 300};
     int bidx = 0, total = 0, ever_ok = 0, stopped = 0, offline_streak = 0;
@@ -1947,6 +1968,7 @@ static void usage(void) {
         "  --login           直接发起一次登录（不探测，调试用）\n"
         "  --probe           只探测一次，退出码 0=在线 3=离线 2=门户\n"
         "  --diagnose        只读采集日志并脱敏输出（默认最近 15 分钟）\n"
+        "  --check-config    离线检查配置（不联网、不输出凭据）\n"
         "  --minutes=N       --diagnose 的时间窗（分钟，默认 15）\n"
         "  --around=时间     --diagnose 取该时刻前后各 2 分钟（\"YYYY-MM-DD HH:MM:SS\"）\n"
         "  --out=文件        --diagnose 写入文件（默认 stdout，权限 600）\n"
@@ -1966,7 +1988,7 @@ int main(int argc, char **argv) {
     Config cfg;
     const char *config_path = g_config_path;
     const char *user = NULL, *pass = NULL;
-    int mode = 0;   /* 0=help 1=daemon 2=once 3=login 4=probe 5=selftest 6=diagnose */
+    int mode = 0;   /* 0=help 1=daemon 2=once 3=login 4=probe 5=selftest 6=diagnose 7=check-config */
     int diag_minutes = 15;
     const char *diag_around = "";
     const char *diag_out = "";
@@ -1989,6 +2011,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--probe") == 0) mode = 4;
         else if (strcmp(a, "--selftest") == 0) mode = 5;
         else if (strcmp(a, "--diagnose") == 0) mode = 6;
+        else if (strcmp(a, "--check-config") == 0) mode = 7;
         else if (strncmp(a, "--minutes=", 10) == 0) diag_minutes = atoi(a + 10);
         else if (strncmp(a, "--around=", 9) == 0) diag_around = a + 9;
         else if (strncmp(a, "--out=", 6) == 0) diag_out = a + 6;
@@ -2005,7 +2028,7 @@ int main(int argc, char **argv) {
 
     if (mode == 0) { usage(); return 0; }
 
-    net_init();
+    if (mode != 7) net_init();
     /* 路由器上不落盘写日志（/tmp 是 tmpfs，写文件等于吃内存）：
      * stderr 由 procd 收进 logd，`logread -e cnkrouter` 即可查看 */
     log_init(cfg.log_level, NULL);
@@ -2027,6 +2050,7 @@ int main(int argc, char **argv) {
 
     if (mode == 6) return run_diagnose(&cfg, diag_minutes, diag_around, diag_out,
                                        diag_fallback, diag_syslog_file);
+    if (mode == 7) return check_config(&cfg);
 
     if (!cfg.username[0]) {
         log_write(LOG_ERR, "配置里没有账号（username=），请编辑 %s", config_path);

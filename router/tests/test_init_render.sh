@@ -31,6 +31,15 @@ procd_add_reload_trigger() { :; }
 
 CNK_CONF_DIR="$TMP"
 export CNK_CONF_DIR
+CNK_BIN="$TMP/cnkrouter-stub"
+cat > "$CNK_BIN" <<'EOF'
+#!/bin/sh
+[ "$1" = "--check-config" ] || exit 99
+case "$2" in --config=*) path=${2#--config=} ;; *) exit 99 ;; esac
+grep -q '^password=reject-me$' "$path" && exit 4
+exit 0
+EOF
+chmod +x "$CNK_BIN"
 . "$INITD"
 
 CONF="$TMP/cnkrouter.conf"
@@ -77,6 +86,12 @@ STUB_password=secret
 STUB_enabled=0
 if render_config; then bad "enabled=0 时不该渲染"; else ok "enabled=0 时跳过"; fi
 [ "$(cat "$CONF")" = "$BEFORE" ] && ok "enabled=0 未动旧配置" || bad "enabled=0 改坏了旧配置"
+
+# 5) 二进制预检失败，旧配置一字节不变
+STUB_enabled=1
+STUB_password=reject-me
+if render_config; then bad "预检失败应拒绝渲染"; else ok "预检失败拒绝渲染"; fi
+[ "$(cat "$CONF")" = "$BEFORE" ] && ok "预检失败未改旧配置" || bad "预检失败改坏旧配置"
 
 echo
 if [ "$fail" -eq 0 ]; then

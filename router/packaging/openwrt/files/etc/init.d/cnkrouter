@@ -12,6 +12,7 @@ USE_PROCD=1
 # 测试可注入（CNK_CONF_DIR），生产固定 /var/etc
 CONF_DIR=${CNK_CONF_DIR:-/var/etc}
 CONF_FILE=$CONF_DIR/cnkrouter.conf
+CNK_BIN=${CNK_BIN:-/usr/bin/cnkrouter}
 
 # 渲染配置到 $CONF_FILE。
 #
@@ -68,6 +69,7 @@ render_config() {
 	tmp="$CONF_FILE.$$"
 	(
 		umask 077
+		exec > "$tmp"
 		echo "auth_url=$auth_url"
 		echo "username=$username"
 		echo "password=$password"
@@ -87,7 +89,7 @@ render_config() {
 		echo "link_recovery=$link_recovery"
 		echo "link_after=$link_after"
 		echo "link_cooldown=$link_cooldown"
-	) > "$tmp" || {
+	) || {
 		rm -f "$tmp"
 		logger -t cnkrouter "渲染配置失败（保留旧配置）"
 		return 1
@@ -102,7 +104,16 @@ render_config() {
 		return 1
 	fi
 
-	chmod 600 "$tmp"
+	chmod 600 "$tmp" || {
+		rm -f "$tmp"
+		logger -t cnkrouter "设置临时配置权限失败，保留旧配置"
+		return 1
+	}
+	if ! "$CNK_BIN" --check-config --config="$tmp" >/dev/null; then
+		rm -f "$tmp"
+		logger -t cnkrouter "配置预检失败，保留旧配置"
+		return 1
+	fi
 	mv -f "$tmp" "$CONF_FILE"
 	logger -t cnkrouter "配置已渲染：$CONF_FILE"
 	return 0

@@ -42,6 +42,7 @@ static:
 test: $(OUT)/cnkrouter
 	$(OUT)/cnkrouter --selftest
 	python3 tests/test_config_keys.py
+	python3 tests/test_config_check.py $(OUT)/cnkrouter
 	sh tests/test_init_render.sh
 	sh tests/test_cleanup.sh
 	python3 tests/e2e_test.py $(OUT)/cnkrouter
