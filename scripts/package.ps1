@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  产出两个发布包：精简版（单 exe，需目标机装 .NET 10 运行时才有设置界面）与
-  完整版（单 exe 双形态，内嵌界面载荷，约 24 MB）——就是 GitHub Release 里上传的那两个。
+  产出两个发布包：精简版（单 exe，无设置界面，不依赖 .NET）与
+  完整版（单 exe 双形态，内嵌界面载荷，设置界面需 .NET 10 运行时）。
 
 .DESCRIPTION
   为什么要单独一个脚本，而不是让 CI 直接 cmake + Compress-Archive：
@@ -112,7 +112,7 @@ function Build-Package([string]$flavor) {
     New-Item -ItemType Directory -Force -Path (Join-Path $docsStage 'evidence') | Out-Null
     $guide = Join-Path $root 'docs\M1-实测指南.md'
     if (Test-Path $guide) { Copy-Item $guide $docsStage -Force }
-    # README 的认证策略表引用了这份证据说明，带进包免得解压后是死链
+    # 保留 Windows 实测依据，供离线发布包查阅。
     $evidence = Join-Path $root 'docs\evidence\newapi_login_20261016.md'
     if (Test-Path $evidence) { Copy-Item $evidence (Join-Path $docsStage 'evidence') -Force }
     foreach ($shot in @('docs\design\ui-settings-20261016.png',
@@ -184,5 +184,5 @@ Step '发布包'
 Get-ChildItem $dist -Filter '*.zip' | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } |
     Format-Table -AutoSize | Out-String | Write-Host
 Write-Host "发布包已就绪：$dist" -ForegroundColor Green
-Write-Host "  精简版：~1 MB，需目标机装 .NET 10 运行时才有设置界面" -ForegroundColor DarkGray
-Write-Host "  完整版：单 exe 双形态（内嵌界面载荷）" -ForegroundColor DarkGray
+Write-Host "  精简版：原生守护与命令行，无设置界面，不依赖 .NET" -ForegroundColor DarkGray
+Write-Host "  完整版：单 exe 双形态，设置界面需 .NET 10 运行时" -ForegroundColor DarkGray
