@@ -66,6 +66,11 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _statusText = "正在连接守护进程…";
     [ObservableProperty] private string _state = "unknown";
     [ObservableProperty] private bool _daemonRunning;
+    [ObservableProperty] private bool _paused;
+    [ObservableProperty] private string _retryStatusText = "守护进程未连接";
+    public string PauseActionText => Paused ? "恢复自动重连" : "暂停自动重连";
+
+    partial void OnPausedChanged(bool value) => OnPropertyChanged(nameof(PauseActionText));
     [ObservableProperty] private string _localIp = "—";
     /// <summary>网关 + 它的 ARP 状态。与「本机 IP」一起才能区分「网关不通」和「认证坏」。</summary>
     [ObservableProperty] private string _gatewayText = "—";
@@ -433,6 +438,8 @@ public partial class MainViewModel : ObservableObject
                 StatusText = "守护进程未运行";
                 LocalIp = "—";
                 GatewayText = "—";
+                Paused = false;
+                RetryStatusText = "守护进程未连接";
                 return;
             }
 
@@ -441,12 +448,20 @@ public partial class MainViewModel : ObservableObject
             {
                 State = "unknown";
                 StatusText = status?["error"]?.GetValue<string>() ?? "守护进程无响应";
+                RetryStatusText = "自动重连状态未知";
                 return;
             }
 
             var data = status["data"];
             State = data?["state"]?.GetValue<string>() ?? "unknown";
             StatusText = data?["message"]?.GetValue<string>() ?? StateText(State);
+            Paused = data?["paused"]?.GetValue<bool>() ?? false;
+            var failed = data?["consecutive_auth_failures"]?.GetValue<int>() ?? 0;
+            var stopped = data?["retry_stopped"]?.GetValue<bool>() ?? false;
+            RetryStatusText = Paused ? $"自动重连已暂停；探测继续；连续认证失败 {failed} 次" :
+                stopped ? $"自动重试已停止；连续认证失败 {failed} 次" :
+                failed > 0 ? $"自动重连运行中；连续认证失败 {failed} 次" :
+                "自动重连运行中";
             // 四段链路各自的状态（W3）：没有 layers 字段时全部显示「未知」，绝不猜
             ApplyLayers(data?["layers"]);
             LocalIp = OrDash(data?["local_ip"]?.GetValue<string>());
@@ -466,6 +481,8 @@ public partial class MainViewModel : ObservableObject
         {
             DaemonRunning = false;
             State = "offline";
+            Paused = false;
+            RetryStatusText = "守护进程未连接";
             LastError = ex.Message;
         }
     }
@@ -825,6 +842,29 @@ public partial class MainViewModel : ObservableObject
             OperationResult = resp?["ok"]?.GetValue<bool>() == true
                 ? "已触发立即重连"
                 : resp?["error"]?.GetValue<string>() ?? "重连请求失败";
+        }
+        catch (IpcException ex)
+        {
+            LastError = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task TogglePauseAsync()
+    {
+        if (!DaemonRunning) return;
+        try
+        {
+            var args = new JsonObject { ["paused"] = !Paused };
+            var resp = await _ipc.SendAsync("set_pause", args);
+            if (resp?["ok"]?.GetValue<bool>() != true)
+            {
+                LastError = resp?["error"]?.GetValue<string>() ?? "切换自动重连失败";
+                return;
+            }
+            Paused = resp["data"]?["paused"]?.GetValue<bool>() ?? Paused;
+            OperationResult = Paused ? "已暂停自动重连；网络探测继续" : "已恢复自动重连";
+            await RefreshStatusAsync();
         }
         catch (IpcException ex)
         {

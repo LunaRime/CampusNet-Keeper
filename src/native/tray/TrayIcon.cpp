@@ -508,6 +508,7 @@ bool RunDaemonLoop(HINSTANCE hinst, AppConfig cfg, bool open_ui_on_start) {
                 // 托盘菜单和窗口消息卡住几秒，点「退出」都没反应。
                 continue;
             }
+            tray.SetPaused(sch->IsPaused());
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

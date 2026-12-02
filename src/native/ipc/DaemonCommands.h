@@ -6,7 +6,7 @@
 namespace cnk {
 
 // 处理设置界面发来的命令（守护进程侧）。命令集见计划任务 25：
-//   get_status / reconnect_now / get_log_tail / get_config / set_config /
+//   get_status / set_pause / reconnect_now / get_log_tail / get_config / set_config /
 //   get_carrier_options / test_profile / probe_target / probe_target_async /
 //   probe_target_result
 //

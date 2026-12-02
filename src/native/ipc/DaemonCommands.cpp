@@ -220,6 +220,9 @@ static IpcResponse HandleImpl(const IpcRequest& req, Scheduler& sch,
         nlohmann::json d;
         d["state"] = RunStateName(snap.state);
         d["message"] = snap.message;
+        d["paused"] = snap.paused;
+        d["consecutive_auth_failures"] = snap.consecutive_auth_failures;
+        d["retry_stopped"] = snap.retry_stopped;
         d["local_ip"] = snap.local_ip;
         // 「本机长什么样」的第二、三个字段：网关与它的 ARP 状态。
         // 只有 local_ip 时，界面无法区分「网关不通（二层断）」和「网关通但认证坏」——
@@ -241,6 +244,16 @@ static IpcResponse HandleImpl(const IpcRequest& req, Scheduler& sch,
         d["probe_url"] = snap.probe_url;
         d["probe_fallback"] = snap.probe_fallback;
         return Ok(req, d.dump());
+    }
+
+    if (req.cmd == "set_pause") {
+        const auto args = nlohmann::json::parse(req.args_json, nullptr, false);
+        if (!args.is_object() || !args.contains("paused") || !args["paused"].is_boolean())
+            return Fail(req, "set_pause 需要布尔参数 paused");
+        const bool paused = args["paused"].get<bool>();
+        sch.SetPaused(paused);
+        LogInfo(paused ? "设置界面已暂停自动重连" : "设置界面已恢复自动重连");
+        return Ok(req, nlohmann::json{{"paused", paused}}.dump());
     }
 
     if (req.cmd == "reconnect_now") {

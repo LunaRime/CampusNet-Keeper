@@ -31,6 +31,40 @@ cnk::AppConfig MakeConfig(const std::string& portal, const std::string& user,
 
 }  // namespace
 
+TEST_CASE("自动重连暂停状态通过 IPC 可读可改") {
+    cnk::Scheduler sch(cnk::AppConfig{});
+    cnk::IpcRequest status;
+    status.id = 1;
+    status.cmd = "get_status";
+    auto read = [&]() {
+        const auto response = cnk::HandleDaemonCommand(status, sch);
+        REQUIRE(response.ok);
+        return nlohmann::json::parse(response.data_json);
+    };
+
+    auto initial = read();
+    CHECK(initial["paused"] == false);
+    CHECK(initial["consecutive_auth_failures"] == 0);
+    CHECK(initial["retry_stopped"] == false);
+
+    cnk::IpcRequest set;
+    set.id = 2;
+    set.cmd = "set_pause";
+    set.args_json = R"({"paused":true})";
+    const auto paused = cnk::HandleDaemonCommand(set, sch);
+    REQUIRE(paused.ok);
+    CHECK(nlohmann::json::parse(paused.data_json)["paused"] == true);
+    CHECK(read()["paused"] == true);
+
+    set.args_json = R"({"paused":"true"})";
+    CHECK_FALSE(cnk::HandleDaemonCommand(set, sch).ok);
+    CHECK(read()["paused"] == true);
+
+    set.args_json = R"({"paused":false})";
+    CHECK(cnk::HandleDaemonCommand(set, sch).ok);
+    CHECK(read()["paused"] == false);
+}
+
 TEST_CASE("探测在线时进入 Online，且本机 IP 留在状态里") {
     cnk::SimServer srv;
     cnk::SimOptions o;

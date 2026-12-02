@@ -124,9 +124,13 @@
                       Command="{Binding RefreshCommand}"/>
               <Button Classes="outline" Content="测试登录" Margin="0,0,8,4"
                       Command="{Binding TestProfileCommand}"/>
+              <Button Classes="outline" Content="{Binding PauseActionText}" Margin="0,0,8,4"
+                      IsEnabled="{Binding DaemonRunning}" Command="{Binding TogglePauseCommand}"/>
               <TextBlock Classes="caption" VerticalAlignment="Center" Margin="0,0,0,4"
                          TextWrapping="Wrap" Text="测试登录会真的发起一次认证"/>
             </WrapPanel>
+            <TextBlock Classes="caption" Text="{Binding RetryStatusText}"
+                       Foreground="{DynamicResource CnkTextSecondary}"/>
           </StackPanel>
         </Grid>
       </Border>

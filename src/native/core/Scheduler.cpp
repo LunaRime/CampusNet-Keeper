@@ -189,9 +189,9 @@ struct Scheduler::Impl {
         s.last_success = last_success;
         s.last_probe = last_probe;
         s.consecutive_auth_failures = consecutive_auth_failures;
+        s.retry_stopped = stop_retrying;
         s.ineffective_logouts = inuse_logout_count;
         s.portal_body = cached_portal_body;
-        s.paused = paused.load();
         s.layer_local = layer_local;
         s.layer_gateway = layer_gateway;
         s.layer_portal = layer_portal;
@@ -199,6 +199,7 @@ struct Scheduler::Impl {
         s.probe_url = last_probe_url;
         s.probe_fallback = (last_probe_mode == 1);
         std::lock_guard<std::mutex> lk(snap_mu_);
+        s.paused = paused.load();
         snap_ = std::move(s);
     }
 
@@ -839,7 +840,11 @@ void Scheduler::NotifyNetworkChanged() {
     LogInfo("收到网络变更事件，立即重新探测");
 }
 
-void Scheduler::SetPaused(bool paused) { impl_->paused.store(paused); }
+void Scheduler::SetPaused(bool paused) {
+    impl_->paused.store(paused);
+    std::lock_guard<std::mutex> lk(impl_->snap_mu_);
+    impl_->snap_.paused = paused;
+}
 bool Scheduler::IsPaused() const { return impl_->paused.load(); }
 
 SchedulerSnapshot Scheduler::Snapshot() const {

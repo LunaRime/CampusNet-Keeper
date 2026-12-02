@@ -39,6 +39,7 @@ struct SchedulerSnapshot {
     int ineffective_logouts = 0;
     std::string portal_body;
     bool paused = false;
+    bool retry_stopped = false;
 
     // 本轮实际请求的探测地址，以及是否走了备用（W5）。
     // 界面据此区分「主地址不可用，已切备用」与「所有探测目标均不可用」。
