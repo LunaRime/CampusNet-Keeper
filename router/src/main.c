@@ -25,6 +25,12 @@
 #include <sys/stat.h> /* chmod：日志文件含现场信息，不能是默认 644 */
 #endif
 
+#ifdef CNK_ROUTER_TEST
+#define CNK_LOG_RETRY_SECONDS 1
+#else
+#define CNK_LOG_RETRY_SECONDS 300
+#endif
+
 static int   g_level = LOG_INFO;
 static FILE *g_logf  = NULL;
 static char  g_log_dir[CNK_PATH_MAX];   /* 空 = 不落盘 */
@@ -62,6 +68,40 @@ static int path_is_safe(const char *p) {
 #else
 #define CNK_FALLBACK_LOG_DIR ""   /* Windows 端只有 CLI：stderr 就是全部 */
 #endif
+
+static time_t g_log_retry_at = 0;
+
+static const char *fallback_log_dir(void) {
+#ifdef CNK_ROUTER_TEST
+    const char *test_dir = getenv("CNK_TEST_FALLBACK_DIR");
+    if (test_dir && test_dir[0]) return test_dir;
+#endif
+    return CNK_FALLBACK_LOG_DIR;
+}
+
+/* 默认数据盘没挂载时不能 mkdir -p /mnt/data/...，那会写进 overlay。 */
+static int primary_log_mount_ready(const char *dir) {
+#ifndef _WIN32
+    FILE *f;
+    char line[512], mountpoint[256];
+    if (strncmp(dir, "/mnt/data/", 10) != 0 && strcmp(dir, "/mnt/data") != 0)
+        return 1;
+    f = fopen("/proc/self/mountinfo", "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%*s %*s %*s %*s %255s", mountpoint) == 1 &&
+            strcmp(mountpoint, "/mnt/data") == 0) {
+            fclose(f);
+            return 1;
+        }
+    }
+    fclose(f);
+#else
+    (void)dir;
+    return 1;
+#endif
+    return 0;
+}
 
 static time_t g_log_warned_at = 0;   /* 「日志不可用」告警的限频时间戳（秒） */
 static int    g_log_fallback = 0;    /* 当前写的是回退目录（tmpfs），不是持久盘 */
@@ -102,6 +142,7 @@ static void log_open_today(void) {
     char date[16], ts[32];
     time_t t = time(NULL);
     struct tm tmv;
+    const char *fallback_dir = fallback_log_dir();
 
     if (!g_log_dir[0]) return;
 #ifdef _WIN32
@@ -113,18 +154,35 @@ static void log_open_today(void) {
 
     /* 今天已经处理过（成功或失败都算）：失败后不能每行重试。
      * g_log_date 在下面先行写入，正是为了给失败路径也留下"今天试过了"。 */
-    if (g_log_date[0] && strcmp(date, g_log_date) == 0) return;
+    if (g_log_date[0] && strcmp(date, g_log_date) == 0) {
+        if ((!g_logf || g_log_fallback) && t >= g_log_retry_at) {
+            FILE *restored = primary_log_mount_ready(g_log_dir)
+                ? log_open_in(g_log_dir, date) : NULL;
+            g_log_retry_at = t + CNK_LOG_RETRY_SECONDS;
+            if (restored) {
+                if (g_logf) fclose(g_logf);
+                g_logf = restored;
+                g_log_fallback = 0;
+                log_stamp(ts, sizeof ts);
+                fprintf(g_logf, "%s [INFO] 日志目录已恢复：后续日志写入持久目录\n", ts);
+                fflush(g_logf);
+                fprintf(stderr, "%s [INFO] 日志目录已恢复：后续日志写入持久目录\n", ts);
+            }
+        }
+        return;
+    }
 
     if (g_logf) { fclose(g_logf); g_logf = NULL; }
     snprintf(g_log_date, sizeof g_log_date, "%s", date);
     g_log_fallback = 0;
+    g_log_retry_at = t + CNK_LOG_RETRY_SECONDS;
 
-    g_logf = log_open_in(g_log_dir, date);
+    g_logf = primary_log_mount_ready(g_log_dir) ? log_open_in(g_log_dir, date) : NULL;
     if (g_logf) return;
 
     /* 持久盘不可用 → 回退 tmpfs。与配置同一个路径时不重复试。 */
-    if (CNK_FALLBACK_LOG_DIR[0] && strcmp(g_log_dir, CNK_FALLBACK_LOG_DIR) != 0) {
-        g_logf = log_open_in(CNK_FALLBACK_LOG_DIR, date);
+    if (fallback_dir[0] && strcmp(g_log_dir, fallback_dir) != 0) {
+        g_logf = log_open_in(fallback_dir, date);
         if (g_logf) g_log_fallback = 1;
     }
 
@@ -134,7 +192,7 @@ static void log_open_today(void) {
     log_stamp(ts, sizeof ts);
     if (g_logf)
         fprintf(stderr, "%s [WARN] 日志目录 %s 不可用，已回退 %s（tmpfs，重启即失）\n",
-                ts, g_log_dir, CNK_FALLBACK_LOG_DIR);
+                ts, g_log_dir, fallback_dir);
     else
         fprintf(stderr, "%s [WARN] 日志目录 %s 与回退目录都不可用，只写系统日志\n",
                 ts, g_log_dir);
@@ -145,6 +203,7 @@ void log_init(int level, const char *dir) {
     if (g_logf) { fclose(g_logf); g_logf = NULL; }
     g_log_date[0] = '\0';
     g_log_fallback = 0;
+    g_log_retry_at = 0;
     g_log_warned_at = 0;          /* 换配置后允许立刻告警一次 */
     if (dir && dir[0]) snprintf(g_log_dir, sizeof g_log_dir, "%s", dir);
     else g_log_dir[0] = '\0';
@@ -182,7 +241,17 @@ void log_write(int level, const char *fmt, ...) {
     if (g_logf && (!g_log_fallback || level <= LOG_INFO)) {
         fputs(line, g_logf);
         fputc('\n', g_logf);
-        fflush(g_logf);
+        if (fflush(g_logf) != 0) {
+            fclose(g_logf);
+            g_logf = NULL;
+            g_log_date[0] = '\0';
+            log_open_today();
+            if (g_logf && (!g_log_fallback || level <= LOG_INFO)) {
+                fputs(line, g_logf);
+                fputc('\n', g_logf);
+                fflush(g_logf);
+            }
+        }
     }
 
     /* ② 系统日志：只留关键状态与告警（DEBUG 不进 logd 的 128KB 环形缓冲）。
@@ -890,6 +959,9 @@ static int run_daemon(Config *c) {
 
     while (!g_stop) {
         ProbeResult pr;
+
+        /* 在线期日志可能完全静默；仍要按时检查数据盘是否恢复。 */
+        log_open_today();
 
         if (g_reload) {
             g_reload = 0;

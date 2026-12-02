@@ -48,6 +48,8 @@ test: $(OUT)/cnkrouter
 	python3 tests/test_reload.py $(OUT)/cnkrouter
 	python3 tests/test_diag.py $(OUT)/cnkrouter
 	python3 tests/test_diag_redaction.py $(OUT)/cnkrouter
+	$(MAKE) OUT=build-logtest CFLAGS='-O2 -Wall -Wextra -std=c99 -pedantic -DCNK_ROUTER_TEST' all
+	python3 tests/test_log_recovery.py build-logtest/cnkrouter
 
 clean:
 	rm -rf $(OUT)
