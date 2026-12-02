@@ -525,11 +525,13 @@ DNS 挂掉时依然可用。第 1 层因 DNS 失败时，只有「AC 复核 `res
 `cnk-blip`（随 ipk 装到 `/usr/bin/`）是**纯观测**探针，不干预状态机、不触发登录/换 IP：
 
 - 每秒 ICMP RTT、每 5 秒 DNS、每 10 秒 HTTP（项目自己的 `generate_204`）；
-  **≥2 个维度同时异常、连续 2 轮**才记事件，单维度（ICMP 被限速、单目标超时）不报；
+  **≥2 个维度同时异常、连续 2 轮**才记 `BEGIN/END` 故障事件；单维慢样本或丢包
+  每个心跳窗口最多记一条 `SLOW_SAMPLE` 和采样明细，不触发认证或换 IP；
 - 每 30 秒一条 `HEARTBEAT` 基线，无故障也有数据；事件时 dump 前 60 秒逐秒采样 +
   ARP / AC `chkstatus` / conntrack / load / WAN IP 快照；
-- 日志 `/mnt/data/log/cnkrouter/blips-YYYY-MM-DD.log`（**600**：里面有 WAN IP、
-  网关 ARP 与 AC 回包字段），`flock` 保证单实例。
+- 日志按天写入 `/mnt/data/log/cnkrouter/blips-YYYY-MM-DD.log`（**600**：里面有 WAN IP、
+  网关 ARP 与 AC 回包字段）；数据盘未挂载时写 `/tmp/cnkrouter`，恢复后自动回切。
+  `flock` 保证单实例。
   这些原始日志**只在本机**；需要外发时走 `--diagnose`，MAC/IP/账号在写盘前脱敏。
 
 ipk **只安装文件、不写 cron**：装包与升级都不会自动开启探针（默认不启动）。

@@ -17,7 +17,7 @@
 #       以上 applet 与选项已由 2026-11-12 真机 23 小时连续运行验证。
 # 维度：每秒 ICMP RTT；每 5 秒 DNS；每 10 秒 HTTP（项目主探测目标 generate_204）；
 #       ICMP 失败时补 ping 网关做二层/WAN 分层
-# 事件：>=2 个维度同时异常、连续 2 轮才开事件；单维度不报（避免 ICMP 限速误报）
+# 故障事件：>=2 个维度同时异常、连续 2 轮才开；单维异常仅记 SLOW_SAMPLE 供回看
 # 心跳：每 30 秒一条基线，即使无事件也持续产出
 # 判读：gw=0=二层/整段；gw=1+pub 不通=WAN/AC 侧；dns_max 抬升=上游 AC DNS；
 #       ct 逼近 65535 或 load 飙升=路由器自身瓶颈。
@@ -26,32 +26,60 @@
 #   网关从默认路由取，门户 host 从渲染后的 /var/etc/cnkrouter.conf 读。
 
 # 落盘权限：日志里有 WAN IP、网关 ARP（带 MAC）与 AC 回包字段，主程序日志已是 600。
-# umask 管新建文件，老部署遗留的 644 文件由下面显式 chmod 修正（升级后不重装也生效）。
+# umask 管新建文件；当前写入的旧文件由下面显式 chmod 收紧到 600。
 umask 077
 
-LOGDIR=/mnt/data/log/cnkrouter
+LOGDIR=${CNK_BLIP_LOGDIR:-/mnt/data/log/cnkrouter}
+FALLBACK_DIR=${CNK_BLIP_FALLBACK_DIR:-/tmp/cnkrouter}
+MOUNT_ROOT=${CNK_BLIP_MOUNT_ROOT:-/mnt/data}
 PUB=223.5.5.5
 DNS_NAME=connectivitycheck.platform.hicloud.com
 HTTP_URL=http://connectivitycheck.platform.hicloud.com/generate_204
-LOCK=/tmp/cnk-blip.lock
-RING=/tmp/cnk-blip.ring
+LOCK=${CNK_BLIP_LOCK:-/tmp/cnk-blip.lock}
+RING=${CNK_BLIP_RING:-/tmp/cnk-blip.ring}
 MAXFAIL=2
 MIN_DIMS=2
 SLOW_MS=200
-HEARTBEAT_SEC=30
+HEARTBEAT_SEC=${CNK_BLIP_HEARTBEAT_SEC:-30}
+case "$HEARTBEAT_SEC" in ''|0|*[!0-9]*) HEARTBEAT_SEC=30 ;; esac
 
 exec 9>"$LOCK" 2>/dev/null || exit 1
 flock -n 9 || exit 0
 
 GW=$(ip -4 route show default 2>/dev/null | awk '/default/{print $3; exit}')
 PORTAL=$(sed -n 's|^auth_url=http[s]*://\([^/:]*\).*|\1|p' /var/etc/cnkrouter.conf 2>/dev/null | head -1)
-[ -d "$LOGDIR" ] || LOGDIR=/tmp
-LOG="$LOGDIR/blips-$(date +%F).log"
-: >> "$LOG" 2>/dev/null || true
-chmod 600 "$LOG" 2>/dev/null || true
 : > "$RING"
 
-log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"; }
+prepare_log_file() {
+  dir=$1
+  day=$2
+  [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 1
+  file="$dir/blips-$day.log"
+  : >> "$file" 2>/dev/null || return 1
+  chmod 600 "$file" 2>/dev/null || return 1
+  printf '%s\n' "$file"
+}
+
+log_file() {
+  day=$1
+  # Recheck the mount and the date at each write. Never create /mnt/data on overlay.
+  if mountpoint -q "$MOUNT_ROOT" 2>/dev/null; then
+    file=$(prepare_log_file "$LOGDIR" "$day") && { printf '%s\n' "$file"; return 0; }
+  fi
+  prepare_log_file "$FALLBACK_DIR" "$day"
+}
+
+log() {
+  stamp=$(date '+%Y-%m-%d %H:%M:%S')
+  LAST_LOG_DAY=${stamp%% *}
+  file=$(log_file "$LAST_LOG_DAY") || return 1
+  printf '%s %s\n' "$stamp" "$1" >> "$file"
+}
+
+log_ring() {
+  file=$(log_file "$LAST_LOG_DAY") || return 1
+  tail -60 "$RING" | sed 's/^/  RING /' >> "$file"
+}
 up_ms() { awk '{printf "%.0f", $1*1000}' /proc/uptime; }
 
 snapshot() {
@@ -76,7 +104,7 @@ reset_stats() {
 }
 
 reset_stats
-fail_run=0; good_run=0; in_event=0; ev_start=0; ev_last_bad=0
+fail_run=0; good_run=0; in_event=0; ev_start=0; ev_last_bad=0; hard_in_window=0
 d=na; dms=0; h=na; hms=0; g=na
 
 log "PROBE_START cnk-blip gw=${GW:-na} portal=${PORTAL:-na} pub=$PUB dns=$DNS_NAME http=$HTTP_URL heartbeat=${HEARTBEAT_SEC}s min_dims=$MIN_DIMS slow=${SLOW_MS}ms"
@@ -142,8 +170,9 @@ while :; do
 
   if [ "$fail_run" -ge "$MAXFAIL" ] && [ "$in_event" -eq 0 ]; then
     in_event=1; ev_start=$(date +%s); ev_last_bad=$ev_start
+    hard_in_window=1
     log "BEGIN dims=$bad_count(icmp=$pf gw=$gfv dns=$dfv http=$hfv slow=$sfv) rtt=$rtt gw=$g | $(snapshot)"
-    tail -60 "$RING" | sed 's/^/  RING /' >> "$LOG"
+    log_ring
   elif [ "$in_event" -eq 1 ] && [ "$bad_count" -ge "$MIN_DIMS" ]; then
     ev_last_bad=$(date +%s)
   fi
@@ -161,6 +190,13 @@ while :; do
     ct=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)
     load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' '/')
     log "HEARTBEAT n=$n ping_fail=$pfail gw_fail=$gw_fail rtt_avg=${avg}ms rtt_max=${rmax}ms slow=$slow dns_fail=$dfail dns_max=${dmax}ms http_fail=$hfail http_max=${hmax}ms co_bad=$co_bad ct=$ct load=$load events_open=$in_event"
+    if [ "$hard_in_window" -eq 0 ] && [ "$in_event" -eq 0 ] &&
+       { [ "$pfail" -gt 0 ] || [ "$slow" -gt 0 ] || [ "$dfail" -gt 0 ] ||
+         [ "$hfail" -gt 0 ] || [ "$dmax" -ge 1500 ] || [ "$hmax" -ge 1500 ]; }; then
+      log "SLOW_SAMPLE ping_fail=$pfail rtt_max=${rmax}ms dns_fail=$dfail dns_max=${dmax}ms http_fail=$hfail http_max=${hmax}ms"
+      log_ring
+    fi
+    hard_in_window=0
     reset_stats
     : > "$RING"
   fi
