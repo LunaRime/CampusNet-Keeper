@@ -2,7 +2,7 @@
 
 校园网认证与断线重连工具。Windows 端提供守护进程和设置界面；OpenWrt 端由路由器登录校园网，让连接到路由器的设备共享会话。
 
-**当前版本：v0.2.2** · [下载 Windows 版](https://github.com/LunaRime/CampusNet-Keeper/releases/tag/v0.2.2) · [查看全部版本](https://github.com/LunaRime/CampusNet-Keeper/releases)
+**当前版本：v0.2.3** · [下载 Windows 版](https://github.com/LunaRime/CampusNet-Keeper/releases/tag/v0.2.3) · [查看全部版本](https://github.com/LunaRime/CampusNet-Keeper/releases)
 
 ## 选择运行方式
 
@@ -18,7 +18,7 @@ Windows 发布页提供 `full-win-x64.zip` 和 `lite-win-x64.zip`。下载后解
 
 ## Windows 快速开始
 
-1. 从 [v0.2.2 发布页](https://github.com/LunaRime/CampusNet-Keeper/releases/tag/v0.2.2)下载完整版并解压；需要设置界面时安装 [.NET 10 运行时](https://dotnet.microsoft.com/download/dotnet/10.0)。
+1. 从 [v0.2.3 发布页](https://github.com/LunaRime/CampusNet-Keeper/releases/tag/v0.2.3)下载完整版并解压；需要设置界面时安装 [.NET 10 运行时](https://dotnet.microsoft.com/download/dotnet/10.0)。
 2. 运行 `CampusNet-Keeper.exe`。程序启动守护进程并打开设置界面；在「配置档案」填写校园网认证地址、账号、运营商和密码，保存后设为生效。
 3. 在概览页查看网络与守护状态。首次配置可用「测试登录」验证认证；若已登录，先从校园网门户注销再测试。异常时到「运行日志」导出已脱敏的诊断信息。
 
