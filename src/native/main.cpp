@@ -190,6 +190,8 @@ int RunProbeNow(cnk::AppConfig& cfg) {
                            "PortalDetected（被 Portal 劫持）", "Offline（无连接）",
                            "BodyMismatch（正文不符，非明确门户）"};
     PrintLine(std::string("结果: ") + names[(int)r.state]);
+    if (r.fail_stage != cnk::ProbeFailStage::None)
+        PrintLine(std::string("失败环节: ") + cnk::ProbeFailStageName(r.fail_stage));
     PrintLine("说明: " + r.message);
     if (tries > 1)
         PrintLine("备注: 首次判定为离线，第 " + std::to_string(tries) + " 次探测才得到上述结果");
@@ -1035,7 +1037,23 @@ int WinMainEntry() {
 //   ② 被脚本捕获（管道 / 文件重定向）→ 直接绑继承来的句柄，不能去 attach 控制台，
 //      否则会把重定向冲掉（build.ps1 靠管道解析 --version / --ui-info）；
 //   ③ 双击 / 开机自启（没有任何句柄，也没有父控制台）→ 保持无控制台，不弹窗、不闪窗。
+// 入口真正做事前先声明每显示器 DPI 感知（清单已声明 PerMonitorV2，这里再兜一层，
+// 兼容清单资源被第三方剥离或旧系统）。必须在创建任何窗口/托盘菜单/弹气泡之前调用，
+// 否则 125%/150% 缩放下托盘右键菜单与窗口会被系统按位图拉伸，字体发虚。
+void EnablePerMonitorDpiAwareness() {
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        const auto set_ctx = reinterpret_cast<SetDpiCtxFn>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
+        if (set_ctx && set_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return;
+    }
+    SetProcessDPIAware();   // 清单已生效时返回失败，无害
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    EnablePerMonitorDpiAwareness();
     BindStandardStreams();
     SetConsoleOutputCP(CP_UTF8);  // 有控制台时统一 UTF-8；无控制台则是无害的空操作
     return WinMainEntry();

@@ -82,6 +82,8 @@ nlohmann::json ProbeDataJson(const ProbeOutcome& po) {
     d["url"] = po.used_url;
     d["state"] = ProbeStateName(po.result.state);
     d["message"] = po.result.message;
+    if (po.result.fail_stage != ProbeFailStage::None)
+        d["fail_stage"] = ProbeFailStageName(po.result.fail_stage);
     d["status"] = po.result.response.status;
     d["elapsed_ms"] = po.total_ms;
     d["used_fallback"] = po.used_fallback;
@@ -157,9 +159,14 @@ IpcResponse StartProbeJob(const IpcRequest& req, const std::shared_ptr<ProbeJobS
                     po = ProbeSingle(settings, want, settings.probe_expect);
                 }
                 data = ProbeDataJson(po);
+                const std::string stage = po.result.fail_stage != ProbeFailStage::None
+                    ? std::string("失败环节=") + ProbeFailStageName(po.result.fail_stage) + "｜"
+                    : std::string();
                 LogInfo("界面后台探测完成：" + po.used_url + "（" +
                         std::to_string(po.total_ms) + "ms，" +
-                        (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") + "）");
+                        (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") +
+                        "）：" + ProbeStateName(po.result.state) + "｜" + stage +
+                        RedactSecrets(po.result.message));
             } catch (const std::exception& e) {
                 error = std::string("探测异常：") + e.what();
             } catch (...) {
@@ -309,9 +316,14 @@ static IpcResponse HandleImpl(const IpcRequest& req, Scheduler& sch,
             : ProbeSingle(cfg.settings, want, cfg.settings.probe_expect);
 
         const nlohmann::json d = ProbeDataJson(po);
+        const std::string stage = po.result.fail_stage != ProbeFailStage::None
+            ? std::string("失败环节=") + ProbeFailStageName(po.result.fail_stage) + "｜"
+            : std::string();
         LogInfo("界面测试了探测地址：" + po.used_url + "（" +
                 std::to_string(po.total_ms) + "ms，" +
-                (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") + "）");
+                (po.all_failed ? "全部不可用" : po.used_fallback ? "备用" : "主地址") + "）：" +
+                ProbeStateName(po.result.state) + "｜" + stage +
+                RedactSecrets(po.result.message));
         return Ok(req, d.dump());
     }
 
@@ -508,7 +520,9 @@ static IpcResponse HandleImpl(const IpcRequest& req, Scheduler& sch,
         d["request_url"] = RedactSecrets(lr.request_url);
         d["request_body"] = RedactSecrets(lr.request_body);
         LogInfo(std::string("界面触发测试登录：") + (lr.success ? "成功" : "失败") +
-                "，策略=" + auth->Name());
+                "，策略=" + auth->Name() +
+                "，探测=" + ProbeStateName(pr.state) + "（" + RedactSecrets(pr.message) + "）" +
+                "，信息=" + RedactSecrets(lr.message));
         return Ok(req, d.dump());
     }
 

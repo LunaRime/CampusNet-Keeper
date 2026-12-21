@@ -383,6 +383,10 @@ bool RunDaemonLoop(HINSTANCE hinst, AppConfig cfg, bool open_ui_on_start) {
     // Scheduler 内部的字符串/计数（那正是旧实现的数据竞争来源）。
     sch->Start();
 
+    // 恢复事件基线：启动后才发生的「稳定态非 Online → Online」才算恢复并弹通知。
+    // 必须在启动任何可能耗时/阻塞的托盘/UI 流程之前取，别把这段期间的恢复漏成静默。
+    unsigned long long seen_recovery = sch->Snapshot().recovery_generation;
+
     if (!tray.Create(hinst, "CampusNet-Keeper 启动中…")) {
         LogError("托盘图标创建失败");
         netwatch.Stop();
@@ -479,8 +483,9 @@ bool RunDaemonLoop(HINSTANCE hinst, AppConfig cfg, bool open_ui_on_start) {
 
     RunState last_state = RunState::Disconnected;
     bool has_last = false;          // 首次状态更新（含 tooltip 初始化）必发生
-    bool ever_was_online = false;   // 曾进入过 Online（用于区分「首次连通」与「掉线恢复」）
-    bool prev_online = false;       // 上一状态是否为 Online
+    // 恢复通知只在调度器**确认的稳定态恢复**（recovery_generation 递增）时弹。
+    // 不再靠托盘轮询 state 推边沿：探测会短暂经过 Probing/Authenticating，
+    // 500ms 抽样一旦撞上就会把例行探测误报成「网络已恢复」（2026-12-21 实测连环误报）。
 
     MSG msg;
     for (;;) {
@@ -513,27 +518,25 @@ bool RunDaemonLoop(HINSTANCE hinst, AppConfig cfg, bool open_ui_on_start) {
             DispatchMessageW(&msg);
         }
 
-        const RunState st = sch->State();
+        const SchedulerSnapshot snap = sch->Snapshot();
+        const RunState st = snap.state;
         if (!has_last || st != last_state) {
-            std::string tip = "CampusNet-Keeper — " + sch->LastMessage();
+            std::string tip = "CampusNet-Keeper — " + snap.message;
             tray.SetState(st, tip);
-
-            // 恢复通知：必须「曾经在线过」再「离开」再「回来」才弹——
-            // 启动瞬态的初始 Disconnected（Tick 之前的显示）与「首次连通」
-            // 都不是恢复，否则会把「启动即在线」误报为「已自动重新登录」。
-            // 文案保持中性：网络抖动（WiFi 重连/无 Portal）的恢复并不经过登录。
-            if (st == RunState::Online && ever_was_online && !prev_online &&
-                cfg.settings.notify_on_reconnect) {
-                tray.ShowBalloon("网络已恢复", "网络连接已恢复正常");
-                LogInfo("连接恢复：网络已回到在线状态");
-            }
             if (st == RunState::AuthFailed || st == RunState::NotCampusNetwork) {
-                tray.ShowBalloon("需要处理", sch->LastMessage());
+                tray.ShowBalloon("需要处理", snap.message);
             }
-            if (st == RunState::Online) ever_was_online = true;
-            prev_online = (st == RunState::Online);
             last_state = st;
             has_last = true;
+        }
+        // 恢复事件：调度器只在「曾经 Online，真实离开 Online 稳定态（离线/门户拦截/
+        // 认证失败等）后重新确认 Online」时递增；例行探测中短暂的 Probing/Authenticating
+        // 不递增。通知开关取快照里的当前生效值（配置热重载立即生效）。
+        if (snap.recovery_generation != seen_recovery) {
+            seen_recovery = snap.recovery_generation;
+            // 日志（连接恢复）由调度器在产生事件的同一处写；托盘只负责弹气泡。
+            if (snap.notify_on_reconnect)
+                tray.ShowBalloon("网络已恢复", "网络连接已恢复正常");
         }
 
         // 空闲等待：有消息（含定时器到期）立刻醒，否则最多等 250ms。

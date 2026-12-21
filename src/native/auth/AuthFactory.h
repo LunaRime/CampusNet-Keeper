@@ -29,6 +29,8 @@ LoginResult ClassifyDrcomReply(int code, const std::string& msg,
 //   0 = AC 明确说不在线（会话失效）
 //  -1 = 查不出来（门户不是 http / 接口不存在 / 超时 / 回包不是 JSONP / 没有 result）
 // 返回 -1 时调用方**不得**据此判离线：非 Dr.COM 部署与临时故障都会落到这里。
-int DrcomAcSessionState(const Profile& p);
+// AC 复核：1=会话在线，0=不在线，-1=查不出来（接口不存在/超时/非 Dr.COM）。
+// detail 非空时写入判定依据或查不出来的原因（供日志定位是哪一层出错）。
+int DrcomAcSessionState(const Profile& p, std::string* detail = nullptr);
 
 }  // namespace cnk

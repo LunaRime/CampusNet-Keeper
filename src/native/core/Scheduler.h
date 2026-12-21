@@ -54,6 +54,18 @@ struct SchedulerSnapshot {
     int layer_gateway = -1;
     int layer_portal = -1;
     int layer_internet = -1;
+
+    // 已确认的「连接恢复」次数：只在**稳定态**（Online/Disconnected/PortalDetected/
+    // AuthFailed/NotCampusNetwork）从非 Online 回到 Online 时递增，探测中的瞬时
+    // Probing/Authenticating 不参与。
+    // 托盘据此判断是否弹「网络已恢复」并写日志——不能再靠轮询 state 猜边沿：
+    // 探测本身会把 state 短暂置为 Probing，500ms 轮询抽样到它就会把
+    // 「例行探测」误判成「断线恢复」（2026-12-21 真机日志连环误报的根因）。
+    unsigned long long recovery_generation = 0;
+
+    // 通知开关的**当前生效值**（随 SetConfig 热重载）。此前托盘只在启动时读了一次
+    // cfg，用户在界面里关闭/打开「重连成功时通知」要重启守护才生效。
+    bool notify_on_reconnect = true;
 };
 
 class Scheduler {

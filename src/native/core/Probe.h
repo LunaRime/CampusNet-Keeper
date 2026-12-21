@@ -11,10 +11,28 @@ namespace cnk {
 // 它不是明确的门户证据，不能触发登录，也不能阻止尝试备用地址。
 enum class NetState { Unknown, Online, PortalDetected, Offline, BodyMismatch };
 
+// 探测失败发生在哪一段：日志里的「失败环节」与界面诊断都据此给出确定说法，
+// 不再让人从 message 文本里猜是 DNS、TCP、超时还是 HTTP 状态码。
+enum class ProbeFailStage {
+    None,
+    Config,      // 没有配置探测地址
+    UrlParse,    // 探测地址格式不合法
+    DnsResolve,  // 域名解析失败
+    TcpConnect,  // 连不上目标端口（拒绝/不可达）
+    Timeout,     // 连接/发送/接收超时
+    HttpExchange,// HTTP 收发失败
+    HttpStatus,  // 收到响应但状态码不是 204 且非劫持
+    BodyVerify,  // 200 但正文不含预期标识且无门户指纹
+};
+
+// 中文环节名（日志/诊断直接用）。
+const char* ProbeFailStageName(ProbeFailStage stage);
+
 struct ProbeResult {
     NetState state = NetState::Unknown;
     HttpResponse response;
     std::string message;
+    ProbeFailStage fail_stage = ProbeFailStage::None;
 };
 
 // 执行一次探测并按 spec §6.1 的规则判定网络状态。
@@ -40,6 +58,14 @@ std::string HostOf(const std::string& url);
 //  -1  = 判不出来（目标全不可达，别据此判离线）
 // 存在的理由：探测页 200+"Success" 不证明能出网——DNS 被劫持时探测页照样 200，
 // 而实际打不开任何网页（2026-10-30 实测僵尸会话持续 9 小时无人察觉，就是缺这层）。
+struct InternetCheckResult {
+    int verdict = -1;
+    // verdict 判出来时说明每个目标看到了什么（哪个回 204/200、哪个被劫持或无响应）。
+    // 进日志的「失败环节」/失败信息，绝不含凭据（目标都是固定公开地址）。
+    std::string detail;
+};
+
+InternetCheckResult CheckInternetReachability();
 int CanReachInternet();
 
 // 通用轮询：每轮调用 probe()，一旦 stop(r) 为真立即返回；否则等待 delay_ms 后重试，

@@ -120,6 +120,7 @@ TEST_CASE("含预期标识但正文超长且无门户指纹时判正文不符") 
     auto r = cnk::ProbeOnce(s);
     // 只是「长度异常」，正文没有门户指纹：不能当明确门户，应允许尝试备用。
     CHECK(r.state == cnk::NetState::BodyMismatch);
+    CHECK(r.fail_stage == cnk::ProbeFailStage::BodyVerify);
     srv.Stop();
 }
 
@@ -135,6 +136,7 @@ TEST_CASE("4xx/5xx 不判门户劫持，避免拿账号反复撞登录") {
     auto r = cnk::ProbeOnce(s);
     CHECK(r.state == cnk::NetState::Offline);
     CHECK(r.message.find("404") != std::string::npos);
+    CHECK(r.fail_stage == cnk::ProbeFailStage::HttpStatus);
     srv.Stop();
 }
 
@@ -163,11 +165,12 @@ TEST_CASE("普通 200 错误页（无门户指纹）判正文不符，不判门�
     srv.Stop();
 }
 
-TEST_CASE("连接失败时判定为离线") {
+TEST_CASE("连接失败时判定为离线，且失败环节标为 TCP 连接") {
     auto s = MakeSettings("http://127.0.0.1:1/ncsi.txt", "Microsoft NCSI");
     auto r = cnk::ProbeOnce(s);
     CHECK(r.state == cnk::NetState::Offline);
     CHECK(r.message.size() > 0);
+    CHECK(r.fail_stage == cnk::ProbeFailStage::TcpConnect);
 }
 
 TEST_CASE("超时判定为离线") {

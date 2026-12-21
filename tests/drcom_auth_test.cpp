@@ -455,23 +455,31 @@ TEST_CASE("AC 复核：会话在=1 / 不在=0 / 查不出来=-1") {
     cnk::SimServer srv;
     REQUIRE(srv.Start(cnk::SimOptions{}, err));
     const auto p = MakeProfile(srv.BaseUrl(), "u", "p", "campus");
-    CHECK(cnk::DrcomAcSessionState(p) == 0);
+    std::string detail;
+    CHECK(cnk::DrcomAcSessionState(p, &detail) == 0);
+    CHECK(detail.find("result=0") != std::string::npos);
 
     // 已有会话（用户先在浏览器里登录过）：result=1 → 在线
     cnk::SimOptions o2;
     o2.session_active = true;
     srv.Stop();
     REQUIRE(srv.Start(o2, err));
-    CHECK(cnk::DrcomAcSessionState(MakeProfile(srv.BaseUrl(), "u", "p", "campus")) == 1);
+    detail.clear();
+    CHECK(cnk::DrcomAcSessionState(MakeProfile(srv.BaseUrl(), "u", "p", "campus"), &detail) == 1);
+    CHECK(detail.find("result=1") != std::string::npos);
     srv.Stop();
 
     // 查不出来必须回 -1（不能回 0）：非 Dr.COM / 门户改版 / 配错地址都会走到这里，
     // 回 0 会让调度器把本来正常的网络判成断网并反复重登。
     cnk::Profile bad_scheme = p;
     bad_scheme.auth_url = "ftp://127.0.0.1/";
-    CHECK(cnk::DrcomAcSessionState(bad_scheme) == -1);
+    detail.clear();
+    CHECK(cnk::DrcomAcSessionState(bad_scheme, &detail) == -1);
+    CHECK(detail.find("不是 http") != std::string::npos);
 
     cnk::Profile no_url = p;
     no_url.auth_url.clear();
-    CHECK(cnk::DrcomAcSessionState(no_url) == -1);
+    detail.clear();
+    CHECK(cnk::DrcomAcSessionState(no_url, &detail) == -1);
+    CHECK(detail.find("为空") != std::string::npos);
 }

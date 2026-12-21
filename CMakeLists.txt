@@ -85,6 +85,16 @@ message(STATUS "构建戳: git ${CNK_GIT_COMMIT}, built ${CNK_BUILD_STAMP}")
 # 守护形态则不申请控制台——双击与开机自启都不会闪黑窗。
 add_executable(CampusNet-Keeper src/native/main.cpp src/native/app.rc)
 target_link_libraries(CampusNet-Keeper PRIVATE cnk_core)
+if(MSVC)
+  # 应用清单（PerMonitorV2）：托盘菜单/气泡与内嵌 Avalonia 界面都由本 exe 承载，
+  # 没有它系统会把进程按位图拉伸，缩放屏上托盘弹窗字体发虚。用链接器清单输入而不是
+  # 塞进 .rc——MSVC 链接器已自动生成一份清单资源，.rc 再嵌一份会 CVT1100 资源重复。
+  set(CNK_APP_MANIFEST "${CMAKE_SOURCE_DIR}/src/native/app.manifest")
+  set_property(TARGET CampusNet-Keeper APPEND PROPERTY LINK_DEPENDS "${CNK_APP_MANIFEST}")
+  target_link_options(CampusNet-Keeper PRIVATE
+    "/MANIFEST:EMBED"
+    "/MANIFESTINPUT:${CNK_APP_MANIFEST}")
+endif()
 
 # GUI 子系统：程序自己决定要不要控制台（main.cpp 的 BindStandardStreams）。
 # 为什么不是控制台子系统：被启动项/双击拉起时 Windows 会先分配一个控制台，Win11 默认

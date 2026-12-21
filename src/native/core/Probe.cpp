@@ -44,6 +44,37 @@ std::string HostOfImpl(const std::string& url) {
 
 std::string HostOf(const std::string& url) { return HostOfImpl(url); }
 
+const char* ProbeFailStageName(ProbeFailStage s) {
+    switch (s) {
+        case ProbeFailStage::Config:      return "未配置探测地址";
+        case ProbeFailStage::UrlParse:    return "探测地址格式错误";
+        case ProbeFailStage::DnsResolve:  return "域名解析（DNS）";
+        case ProbeFailStage::TcpConnect:  return "TCP 连接";
+        case ProbeFailStage::Timeout:     return "请求超时";
+        case ProbeFailStage::HttpExchange:return "HTTP 收发";
+        case ProbeFailStage::HttpStatus:  return "探测页 HTTP 状态码";
+        case ProbeFailStage::BodyVerify:  return "探测页正文校验";
+        case ProbeFailStage::None:
+        default:                          return "无";
+    }
+}
+
+namespace {
+
+ProbeFailStage MapHttpFailStage(HttpFailStage s) {
+    switch (s) {
+        case HttpFailStage::UrlParse:    return ProbeFailStage::UrlParse;
+        case HttpFailStage::DnsResolve:  return ProbeFailStage::DnsResolve;
+        case HttpFailStage::TcpConnect:  return ProbeFailStage::TcpConnect;
+        case HttpFailStage::Timeout:     return ProbeFailStage::Timeout;
+        case HttpFailStage::ReceiveBody: return ProbeFailStage::HttpExchange;
+        case HttpFailStage::None:
+        default:                         return ProbeFailStage::HttpExchange;
+    }
+}
+
+}  // namespace
+
 ProbeResult ProbeOnce(const Settings& s) {
     // 夹取上限防 int 溢出（UI 可能被填入极大值）；<=0 走 3 秒兜底
     int secs = s.probe_timeout_seconds;
@@ -59,6 +90,7 @@ ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
     if (url.empty()) {
         r.state = NetState::Unknown;
         r.message = "未配置探测地址";
+        r.fail_stage = ProbeFailStage::Config;
         return r;
     }
 
@@ -74,6 +106,7 @@ ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
     if (!HttpPerform(req, r.response, err)) {
         r.state = NetState::Offline;
         r.message = "探测失败：" + err;
+        r.fail_stage = MapHttpFailStage(r.response.fail_stage);
         return r;
     }
 
@@ -131,6 +164,7 @@ ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
         }
 
         r.state = NetState::BodyMismatch;
+        r.fail_stage = ProbeFailStage::BodyVerify;
         r.message = has_expect
             ? "正文长度异常（" + std::to_string(body.size()) +
                   " 字节）且未识别出门户指纹，不按门户处理"
@@ -144,35 +178,55 @@ ProbeResult ProbeOnceAt(const Settings& s, const std::string& url,
     // 且 404 页没有门户特征，厂商识别还退化成 unknown。判离线走快速重探，
     // 等真正的 302 出现再触发认证。
     r.state = NetState::Offline;
+    r.fail_stage = ProbeFailStage::HttpStatus;
     r.message = "HTTP " + std::to_string(status) + "（非门户劫持，暂不触发登录）";
     return r;
 }
 
-int CanReachInternet() {
-    static const char* kUrls[] = {
-        "http://connect.rom.miui.com/generate_204",
-        "http://www.baidu.com/robots.txt",
-        nullptr
+InternetCheckResult CheckInternetReachability() {
+    static const struct {
+        const char* url;
+        const char* name;
+    } kTargets[] = {
+        {"http://connect.rom.miui.com/generate_204", "小米 generate_204"},
+        {"http://www.baidu.com/robots.txt", "百度 robots.txt"},
     };
+    InternetCheckResult out;
     bool got_response = false;
-    for (int i = 0; kUrls[i]; ++i) {
+    std::string evidence;
+    auto note = [&evidence](const std::string& s) {
+        if (!evidence.empty()) evidence += "；";
+        evidence += s;
+    };
+    for (const auto& t : kTargets) {
         HttpRequest req;
-        req.url = kUrls[i];
+        req.url = t.url;
         req.method = "GET";
         req.timeout_ms = 5000;
         req.follow_redirects = false;
         HttpResponse resp;
         std::string err;
-        if (!HttpPerform(req, resp, err)) continue;  // 目标不可达，试下一个
+        if (!HttpPerform(req, resp, err)) {
+            note(std::string(t.name) + " 请求失败（" + err + "）");
+            continue;  // 目标不可达，试下一个
+        }
         got_response = true;
         if (resp.status == 204 ||
             (resp.status == 200 && resp.body.find("User-agent") != std::string::npos)) {
-            return 1;
+            out.verdict = 1;
+            out.detail = std::string(t.name) + " 可达（HTTP " + std::to_string(resp.status) + "）";
+            return out;
         }
         // 有响应但内容不对 → 多半被劫持到门户页，明确不通（继续试下一个，可能两个都这样）
+        note(std::string(t.name) + " 返回 HTTP " + std::to_string(resp.status) +
+             "（内容不符合预期，疑似被劫持）");
     }
     // 有响应但都不对 = 确定出不去（判僵尸）；一个都没搭上 = 判不出来（目标可能被墙）
-    return got_response ? 0 : -1;
+    out.verdict = got_response ? 0 : -1;
+    out.detail = evidence;
+    return out;
 }
+
+int CanReachInternet() { return CheckInternetReachability().verdict; }
 
 }  // namespace cnk

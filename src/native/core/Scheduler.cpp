@@ -47,6 +47,14 @@ bool WantsAcRecheck(const Profile& p) {
     return p.vendor.empty() || p.vendor == "auto" || p.vendor == "drcom";
 }
 
+// 分层结论的紧凑文字：通 / 失败 / 未知。未知只表示本轮没取得该层证据，
+// 绝不把「没问」写成「通」。
+std::string LayerSummary(int local, int gateway, int portal, int internet) {
+    auto word = [](int v) { return v == 1 ? "通" : (v == 0 ? "失败" : "未知"); };
+    return "分层：本机=" + std::string(word(local)) + "，网关=" + word(gateway) +
+           "，门户=" + word(portal) + "，出网=" + word(internet);
+}
+
 }  // namespace
 
 const char* RunStateName(RunState s) {
@@ -65,6 +73,13 @@ const char* RunStateName(RunState s) {
 struct Scheduler::Impl {
     AppConfig cfg;
     RunState state = RunState::Disconnected;
+    // 最近一次「稳定态」：只记录真的结论（Online / Disconnected / PortalDetected /
+    // AuthFailed / NotCampusNetwork），不记录瞬时态 Probing / Authenticating。
+    // 恢复判定只比较稳定态：例行探测短暂经过 Probing 再回到 Online 不算恢复。
+    RunState settled_state = RunState::Disconnected;
+    bool ever_online = false;
+    unsigned long long recovery_generation = 0;
+    std::string last_ac_detail;
     std::string message = "尚未开始";
     long long last_success = 0;
     long long last_probe = 0;
@@ -176,6 +191,23 @@ struct Scheduler::Impl {
         next_probe = Clock::now() + std::chrono::seconds(seconds);
     }
 
+    // 写入一个「真实结论」状态（非瞬时态）。瞬时态 Probing/Authenticating 直接写 state，
+    // 绝不碰 settled_state；恢复计数只看从非 Online 稳定态进入 Online。
+    void EnterSettled(RunState s) {
+        state = s;
+        settled_state = s;
+    }
+
+    // 返回 true 表示这是一次「稳定态非 Online → Online」的真实恢复（调用方写日志）。
+    bool EnterOnlineSettled() {
+        const bool recovered = ever_online && settled_state != RunState::Online;
+        state = RunState::Online;
+        if (recovered) ++recovery_generation;
+        ever_online = true;
+        settled_state = RunState::Online;
+        return recovered;
+    }
+
     // ---------------- 快照与命令（W2） ----------------
 
     /// 把当前状态打包成快照并发布。写者只有调度线程，读方永远看到自洽的一组值。
@@ -198,6 +230,8 @@ struct Scheduler::Impl {
         s.layer_internet = layer_internet;
         s.probe_url = last_probe_url;
         s.probe_fallback = (last_probe_mode == 1);
+        s.recovery_generation = recovery_generation;
+        s.notify_on_reconnect = cfg.settings.notify_on_reconnect;
         std::lock_guard<std::mutex> lk(snap_mu_);
         s.paused = paused.load();
         snap_ = std::move(s);
@@ -249,6 +283,7 @@ struct Scheduler::Impl {
         // 换了配置（可能连门户地址都改了）：AC 复核重新问一次
         last_ac_check = Clock::time_point{};
         last_ac_verdict = -1;
+        last_ac_detail.clear();
     }
 
     void ApplyForceReconnect() {
@@ -263,6 +298,7 @@ struct Scheduler::Impl {
         // 用户主动点「立即重连」：AC 复核也立刻重问一次，别让 30 秒节流把第一次判定吃掉
         last_ac_check = Clock::time_point{};
         last_ac_verdict = -1;
+        last_ac_detail.clear();
     }
 
     void DrainCommands() {
@@ -329,7 +365,7 @@ struct Scheduler::Impl {
     }
 
     void FinishOnline(const std::string& msg) {
-        state = RunState::Online;
+        const bool recovered = EnterOnlineSettled();
         message = msg;
         last_success = NowUnix();
         ever_succeeded = true;
@@ -340,8 +376,10 @@ struct Scheduler::Impl {
         // 刚登录成功：AC 那边的会话是新的，旧的复核结论（可能就是「不在线」）必须作废
         last_ac_verdict = -1;
         last_ac_check = Clock::time_point{};
+        last_ac_detail.clear();
         ScheduleNext(cfg.settings.probe_interval_seconds);
         ResetCache();
+        if (recovered) LogInfo("连接恢复：网络已回到在线状态");
     }
 
     // 注销一次（受冷却与限次约束）。返回 true 表示**确实发了**注销请求。
@@ -362,7 +400,7 @@ struct Scheduler::Impl {
     // 「账号会话被占」：服务器说已在线、却没说是本终端。
     // 处置：注销 → 立即重登一次（重登结果是唯一的真相来源）。
     void HandleSessionConflict(IAuth& auth, const Profile& p, const NetContext& ctx) {
-        state = RunState::Disconnected;
+        EnterSettled(RunState::Disconnected);
         if (TryLogout(auth, p)) {
             const LoginResult again = auth.Login(p, ctx);
             LogInfo(std::string("注销后重登：") + (again.success ? "成功" : "失败") +
@@ -378,7 +416,7 @@ struct Scheduler::Impl {
             return;
         }
         if (inuse_logout_count >= kMaxIneffectiveLogouts) {
-            state = RunState::AuthFailed;
+            EnterSettled(RunState::AuthFailed);
             stop_retrying = true;
             session_stuck = true;
             message = "账号会话一直被占用（已注销 " +
@@ -399,7 +437,7 @@ struct Scheduler::Impl {
     // 处置与上一条相同：注销 → 重登；不清掉那条记录，重试多少次都是同一句"已在线"。
     void HandleZombieSession(IAuth& auth, const Profile& p, const NetContext& ctx) {
         LogWarn("登录被判『终端已在线』但复测不在线：判定为僵尸会话，尝试注销后重登");
-        state = RunState::Disconnected;
+        EnterSettled(RunState::Disconnected);
         if (TryLogout(auth, p)) {
             // 注销是否被 AC 确认：chkstatus 明确说「会话还在」才判本次注销无效。
             // 真机 2026-11-15：老式端点回 "Logout succeed."，AC 却仍记着在线，
@@ -420,7 +458,7 @@ struct Scheduler::Impl {
             return;
         }
         if (inuse_logout_count >= kMaxIneffectiveLogouts) {
-            state = RunState::AuthFailed;
+            EnterSettled(RunState::AuthFailed);
             stop_retrying = true;
             session_stuck = true;
             message = "服务器侧会话一直清不掉（已注销 " +
@@ -476,6 +514,7 @@ struct Scheduler::Impl {
             local_route = LocalRoute{};
             last_ac_check = Clock::time_point{};
             last_ac_verdict = -1;
+            last_ac_detail.clear();
             // 让下一轮探测必定重记一行（含新的本机地址/网关），否则"换了网"在日志里无痕
             last_logged_probe_state = -1;
             last_logged_fault_message.clear();
@@ -526,16 +565,14 @@ void Scheduler::Impl::DoProbe() {
         last_probe_mode = mode;
     }
 
-    // 探测结论只在「状态变化」时记 INFO：出问题时能一眼看出是"根本没网"还是"被劫持"。
+    // 探测结论只在「最终结论变化」时记 INFO：出问题时能一眼看出是"根本没网"还是"被劫持"。
     // 2026-10-26 的事故就是缺这一行——日志里只有"网络变更事件"和"连接恢复"，
     // 中间 8 分钟既没网也连不上门户，事后完全看不出当时探测到的是什么。
+    // 2026-12-21 补强：一行里必须同时给出「失败环节」（DNS/TCP/超时/HTTP 状态码/
+    // 门户/AC 复核/出网验证）与四层的通过/失败/未知，否则只有一句"offline"还是
+    // 不知道断在哪一段；AC/出网复核把 Online 降级后也要按降级后的结论记录。
     // 额外规则：持续故障（offline/unknown/body_mismatch）时，message 变化也要记——
     // "DNS 失败"变"连接超时"是故障层次迁移，只按状态去重会把它吞掉。
-    const bool state_changed = (int)pr.state != last_logged_probe_state;
-    const bool faulting = pr.state == NetState::Offline ||
-                          pr.state == NetState::Unknown ||
-                          pr.state == NetState::BodyMismatch;
-    const bool fault_msg_changed = faulting && pr.message != last_logged_fault_message;
 
     // 门户地址：日志判读、本机地址/网关、AC 复核都走同一个口径
     const Profile* active = ActiveProfile(cfg);
@@ -547,23 +584,7 @@ void Scheduler::Impl::DoProbe() {
     if (local_ip.empty()) local_ip = LocalIpForPortal(portal_url);
     layer_local = local_ip.empty() ? -1 : 1;
 
-    // 网关/ARP：只在结论变化时问系统。RouteForUrl 要先解析门户主机名，
-    // 域名型门户在 DNS 挂掉时每次都会卡几秒——不能放进每轮探测的必经路径
-    //（2026-11-01 那次故障正是「DNS 和门户一起挂」，每 3 秒一次解析会拖死调度）。
-    if (state_changed || fault_msg_changed) {
-        local_route = RouteForUrl(portal_url);
-        last_logged_probe_state = (int)pr.state;
-        if (faulting) last_logged_fault_message = pr.message;
-        // 顺带记下「到门户时本机长什么样」：没有地址 / 链路本地 / 有地址但网关不通，
-        // 这三种在日志里必须能区分开，否则"连不上"仍然是个黑盒。
-        LogInfo(std::string("探测结果：") + NetStateName(pr.state) + "（" +
-                RedactSecrets(pr.message) + "）｜" + DescribeRoute(local_route));
-    }
-
-    /* 网关段：只有 ARP「已解析」才是通过的证据；「未解析」是明确的失败证据；
-       直连/回环/查不出来一律未知（-1）——别把"没问"当成"通了"。 */
-    layer_gateway = local_route.gateway_arp == 1 ? 1
-                  : local_route.gateway_arp == 0 ? 0 : -1;
+    std::string fail_override;   // 后置复核降级时的失败环节（优先于探测阶段）
 
     if (pr.state == NetState::Online) {
         // 第二层：AC 复核。探测页 200+"Success" 不证明会话还在——本网实测 DNS 被劫持后
@@ -576,46 +597,97 @@ void Scheduler::Impl::DoProbe() {
                 Clock::now() - last_ac_check >=
                     std::chrono::seconds(kAcRecheckIntervalSeconds)) {
                 last_ac_check = Clock::now();
-                last_ac_verdict = DrcomAcSessionState(*active);
+                last_ac_detail.clear();
+                last_ac_verdict = DrcomAcSessionState(*active, &last_ac_detail);
             }
             ac = last_ac_verdict;
         }
         layer_portal = ac == 1 ? 1 : (ac == 0 ? 0 : -1);
         if (ac == 0) {
-            LogWarn("探测页可通但认证服务器判定不在线（AC 会话多半已失效），按离线处理");
             pr.state = NetState::Offline;
-            pr.message = "探测页可通但认证服务器判定不在线（疑似会话已失效）";
-            // 落到下面的 Offline 分支
-        } else if (const int can = CanReachInternet(); can == 0) {
-            layer_internet = 0;
+            pr.message = "探测页可通但认证服务器判定不在线（AC 复核：" +
+                         (last_ac_detail.empty() ? std::string("result=0") : last_ac_detail) +
+                         "）";
+            fail_override = "认证服务器会话复核（AC）";
+        } else {
             // 第三层验证：探测页 200+"Success" 不证明真能出网——DNS 被劫持时探测页照样 200，
             // 而实际打不开网页（2026-10-30 router 端实测僵尸会话持续 9 小时无人察觉）。
             // 明确出不了网（有响应但内容不对）才降级离线、触发重连；判不出来维持在线。
-            LogWarn("探测判在线但实际出不了网（疑似僵尸会话/劫持），降级为离线");
-            pr.state = NetState::Offline;
-            pr.message = "探测页可通但实际出不了网（疑似僵尸会话）";
-            // 落到下面的 Offline 分支
-        } else {
-            layer_internet = can == 1 ? 1 : -1;
-            state = RunState::Online;
-            message = "网络正常";
-            ever_succeeded = true;
-            backoff_index = 0;
-            consecutive_auth_failures = 0;
-            inuse_logout_count = 0;
-            // 网络已恢复（可能是用户手动登录成功）：解除停止，恢复正常调度
-            stop_retrying = false;
-            session_stuck = false;
-            total_auth_attempts = 0;
-            ScheduleNext(cfg.settings.probe_interval_seconds);
-            ResetCache();
-            return;
+            const InternetCheckResult inet = CheckInternetReachability();
+            if (inet.verdict == 0) {
+                layer_internet = 0;
+                pr.state = NetState::Offline;
+                pr.message = "探测页可通但实际出不了网（出网验证：" +
+                             (inet.detail.empty()
+                                  ? std::string("目标有响应但内容不符合预期")
+                                  : inet.detail) +
+                             "）";
+                fail_override = "出网验证（转发面）";
+            } else {
+                layer_internet = inet.verdict == 1 ? 1 : -1;
+            }
         }
     }
 
     /* 探测页被劫持到门户：这是「没认证」的**证据**（不是猜的），门户段记失败。
        offline / unknown 不构成门户段的证据，保持 -1（界面显示"未知"）。 */
     if (pr.state == NetState::PortalDetected) layer_portal = 0;
+
+    const bool state_changed = (int)pr.state != last_logged_probe_state;
+    const bool faulting = pr.state == NetState::Offline ||
+                          pr.state == NetState::Unknown ||
+                          pr.state == NetState::BodyMismatch;
+    const bool fault_msg_changed = faulting && pr.message != last_logged_fault_message;
+
+    if (state_changed || fault_msg_changed) {
+        // 网关/ARP：只在结论变化时问系统。RouteForUrl 要先解析门户主机名，
+        // 域名型门户在 DNS 挂掉时每次都会卡几秒——不能放进每轮探测的必经路径
+        //（2026-11-01 那次故障正是「DNS 和门户一起挂」，每 3 秒一次解析会拖死调度）。
+        local_route = RouteForUrl(portal_url);
+        layer_gateway = local_route.gateway_arp == 1 ? 1
+                      : local_route.gateway_arp == 0 ? 0 : -1;
+        last_logged_probe_state = (int)pr.state;
+        if (faulting) last_logged_fault_message = pr.message;
+        // 顺带记下「到门户时本机长什么样」+「断在哪一环节/哪一层」：没有地址 /
+        // 链路本地 / 有地址但网关不通这三种在日志里必须能区分开，否则"连不上"仍是黑盒。
+        std::string stage = fail_override;
+        if (stage.empty()) {
+            if (pr.state == NetState::PortalDetected)
+                stage = "门户认证拦截（需要登录）";
+            else if (pr.fail_stage != ProbeFailStage::None)
+                stage = ProbeFailStageName(pr.fail_stage);
+        }
+        std::string line = std::string("探测结果：") + NetStateName(pr.state) + "（" +
+                           RedactSecrets(pr.message) + "）";
+        if (!stage.empty()) line += "｜失败环节=" + stage;
+        line += "｜" + LayerSummary(layer_local, layer_gateway, layer_portal, layer_internet);
+        line += "｜" + DescribeRoute(local_route);
+        LogInfo(line);
+    }
+
+    /* 网关段：只有 ARP「已解析」才是通过的证据；「未解析」是明确的失败证据；
+       直连/回环/查不出来一律未知（-1）——别把"没问"当成"通了"。 */
+    layer_gateway = local_route.gateway_arp == 1 ? 1
+                  : local_route.gateway_arp == 0 ? 0 : -1;
+
+    if (pr.state == NetState::Online) {
+        const bool recovered = EnterOnlineSettled();
+        message = "网络正常";
+        ever_succeeded = true;
+        backoff_index = 0;
+        consecutive_auth_failures = 0;
+        inuse_logout_count = 0;
+        // 网络已恢复（可能是用户手动登录成功）：解除停止，恢复正常调度
+        stop_retrying = false;
+        session_stuck = false;
+        total_auth_attempts = 0;
+        ScheduleNext(cfg.settings.probe_interval_seconds);
+        ResetCache();
+        // 恢复日志只在这里（真实稳定态边沿）写：例行探测短暂经过 Probing 不触发
+        //「连接恢复」，托盘也只按 recovery_generation 弹气泡。
+        if (recovered) LogInfo("连接恢复：网络已回到在线状态");
+        return;
+    }
 
     // 终止态巡检：只确认网络是否恢复，不改写状态与消息——
     // 否则「认证失败（待用户改配置）」的显示会被常规探测流程覆盖
@@ -626,7 +698,7 @@ void Scheduler::Impl::DoProbe() {
     }
 
     if (pr.state == NetState::Offline) {
-        state = RunState::Disconnected;
+        EnterSettled(RunState::Disconnected);
         message = pr.message;
         ScheduleNext(3);  // 快速重探，改善恢复延迟
         return;
@@ -635,7 +707,7 @@ void Scheduler::Impl::DoProbe() {
     if (pr.state == NetState::BodyMismatch) {
         // 200 但正文既不符合预期、也没有门户指纹：这是「不可用」，不是门户证据。
         // 不触发登录，走快速重探；如果备用地址可用，ProbePlan 已经在同一轮切过去了。
-        state = RunState::Disconnected;
+        EnterSettled(RunState::Disconnected);
         message = pr.message;
         ScheduleNext(3);
         return;
@@ -643,14 +715,14 @@ void Scheduler::Impl::DoProbe() {
 
     if (pr.state == NetState::Unknown) {
         // 尚未配置有效的探测地址；等待用户补齐配置（SetConfig 会重置调度）
-        state = RunState::Disconnected;
+        EnterSettled(RunState::Disconnected);
         message = pr.message;
         ScheduleNext(3);
         return;
     }
 
     // PortalDetected
-    state = RunState::PortalDetected;
+    EnterSettled(RunState::PortalDetected);
     // 暂停时跳过登录：仍显示「需认证」状态，但绝不拿账号去撞门户。
     // 用户手动点「立即重连」时 manual=true，放行这一次。
     if (paused && !manual) {
@@ -697,7 +769,7 @@ void Scheduler::Impl::DoProbe() {
 void Scheduler::Impl::DoLogin() {
     const Profile* p = ActiveProfile(cfg);
     if (!p) {
-        state = RunState::AuthFailed;
+        EnterSettled(RunState::AuthFailed);
         message = "没有可用的账号配置，请在设置中添加";
         stop_retrying = true;
         return;
@@ -731,6 +803,7 @@ void Scheduler::Impl::DoLogin() {
     LoginResult lr = auth->Login(effective, ctx);
 
     LogInfo(std::string("登录结果：") + (lr.success ? "成功" : "失败") +
+            "，环节=策略 " + auth->Name() +
             "，信息=" + RedactSecrets(lr.message));
     LogInfo("请求地址：" + RedactSecrets(lr.request_url));
 
@@ -754,7 +827,7 @@ void Scheduler::Impl::DoLogin() {
 
     // 厂商明确报凭据错误：停止重试，等用户改配置
     if (lr.vendor_code == 2) {
-        state = RunState::AuthFailed;
+        EnterSettled(RunState::AuthFailed);
         message = lr.message.empty() ? "账号或密码错误" : lr.message;
         stop_retrying = true;
         LogError("检测到凭据错误，已停止自动重试：" + message);
@@ -767,7 +840,7 @@ void Scheduler::Impl::DoLogin() {
     // 非校园网保护：从未成功过，且连续尝试达到上限
     const int limit = 3;
     if (!ever_succeeded && total_auth_attempts >= limit) {
-        state = RunState::NotCampusNetwork;
+        EnterSettled(RunState::NotCampusNetwork);
         message = "多次尝试均失败，当前网络可能不是校园网，已停止自动重试。"
                   "接入校园网后将自动恢复。";
         stop_retrying = true;
@@ -776,7 +849,7 @@ void Scheduler::Impl::DoLogin() {
         return;
     }
 
-    state = RunState::Disconnected;
+    EnterSettled(RunState::Disconnected);
     message = lr.message.empty() ? "登录失败，将重试" : lr.message;
     const int wait = CurrentBackoff();
     AdvanceBackoff();

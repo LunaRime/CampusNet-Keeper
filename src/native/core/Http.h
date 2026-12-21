@@ -27,6 +27,22 @@ struct HttpRequest {
     bool follow_redirects = false;
 };
 
+// 失败发生在哪一段（HttpPerform 返回 false 时有效）。调用方据此把「连不通」
+// 说清楚是地址/解析/TCP/超时/收发/状态码哪一层，而不是只看到一句笼统的失败。
+enum class HttpFailStage {
+    None,
+    UrlParse,       // URL 不是合法的 http(s) 绝对地址
+    SessionInit,    // WinHttpOpen / 超时设置失败
+    RequestOpen,    // 打开请求句柄/关闭重定向失败
+    DnsResolve,     // 主机名解析失败（12007）
+    TcpConnect,     // TCP 连接被拒/不可达（12029）
+    Timeout,        // 连接/发送/接收/总时限超时（12002 等）
+    SendRequest,    // 请求发送失败（其他错误码）
+    ReceiveResponse,// 接收响应失败
+    StatusQuery,    // 状态码查询失败
+    ReceiveBody,    // 读取正文失败/超总时限
+};
+
 struct HttpResponse {
     int status = 0;
     std::string body;
@@ -35,6 +51,7 @@ struct HttpResponse {
     std::string content_type;
     std::string effective_url;
     std::string error;
+    HttpFailStage fail_stage = HttpFailStage::None;
 
     // 契约：HttpPerform 返回 false 时 status 恒为 0、error 非空，故只看 status
     // 也不会误判。正文只要不完整（读取失败或超出总时限）就绝不返回 true，

@@ -1,5 +1,6 @@
 #include "doctest.h"
 #include "core/Scheduler.h"
+#include "core/Log.h"
 #include "ipc/DaemonCommands.h"
 #include "sim/SimServer.h"
 #include "json.hpp"
@@ -27,6 +28,20 @@ cnk::AppConfig MakeConfig(const std::string& portal, const std::string& user,
     cfg.profiles.push_back(p);
     cfg.active_profile = "默认";
     return cfg;
+}
+
+// 日志里必须真的出现这条诊断（只测函数不算数：要打真正发出的日志行）
+bool LogContains(const std::string& needle) {
+    for (const auto& line : cnk::LogTail(500))
+        if (line.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+int CountLogContaining(const std::string& needle) {
+    int n = 0;
+    for (const auto& line : cnk::LogTail(500))
+        if (line.find(needle) != std::string::npos) ++n;
+    return n;
 }
 
 }  // namespace
@@ -94,6 +109,10 @@ TEST_CASE("AC 说不在线时，探测页成功也判离线（DNS 劫持假在�
 
     CHECK(sch.State() == cnk::RunState::Disconnected);
     CHECK(sch.LastMessage().find("认证服务器判定不在线") != std::string::npos);
+    CHECK(sch.LastMessage().find("AC 复核") != std::string::npos);
+    CHECK(sch.LastMessage().find("result=0") != std::string::npos);
+    CHECK(LogContains("失败环节=认证服务器会话复核（AC）"));
+    CHECK(LogContains("门户=失败"));
     // 判离线后走的是离线分支（3 秒后重探），不该立刻拿账号去撞登录接口
     CHECK(srv.LoginCount() == 0);
     srv.Stop();
@@ -753,4 +772,131 @@ TEST_CASE("注入的配置路径真的生效（不是偷偷读 %APPDATA%）") {
     const cnk::IpcResponse resp = cnk::HandleDaemonCommandAt(req, sch, missing.u8string());
     CHECK(!resp.ok);
     CHECK(resp.error.find("读取配置失败") != std::string::npos);
+}
+
+// ===================== 连接恢复计数（2026-12-21 误报根因） =====================
+//
+// 托盘每 500ms 轮询 state 推「离开在线→回到在线」的边沿，而每次例行探测都会把
+// state 短暂置成 Probing——抽样撞上它就把在线网络的正常探测误报成「网络已恢复」。
+// 恢复改由调度器按**稳定态**产生事件：Probing/Authenticating 不参与，只有真的
+// 从离线/门户/认证失败等结论回到 Online 才递增。下面钉住这个语义。
+
+TEST_CASE("例行探测的 Probing 瞬时态不触发恢复计数，真实断线恢复才递增一次") {
+    cnk::SimServer srv;
+    cnk::SimOptions o;
+    o.session_active = true;
+    std::string err;
+    REQUIRE(srv.Start(o, err));
+
+    cnk::AppConfig cfg = MakeConfig(srv.BaseUrl(), "u", "p");
+    cfg.settings.probe_url = srv.BaseUrl() + "/sim_probe";
+    cfg.settings.probe_expect = "Microsoft NCSI";
+    cfg.settings.probe_interval_seconds = 0;   // 每轮 Tick 都探测
+
+    cnk::Scheduler sch(cfg);
+    // 备用也钉在本机关闭端口，避免断线用例把请求打到真实外网（测试确定、不依赖网络）
+    sch.SetFallbackOverride({"http://127.0.0.1:1/fb", ""});
+    const int recover_logs_before = CountLogContaining("连接恢复：网络已回到在线状态");
+    sch.Tick();
+    REQUIRE(sch.State() == cnk::RunState::Online);
+    CHECK(sch.Snapshot().recovery_generation == 0);   // 启动后首次在线不算「恢复」
+    CHECK(CountLogContaining("连接恢复：网络已回到在线状态") == recover_logs_before);
+
+    // 在线状态下的例行探测：内部会经过 Probing 瞬时态，但不得产生恢复事件/恢复日志
+    sch.Tick();
+    sch.Tick();
+    CHECK(sch.State() == cnk::RunState::Online);
+    CHECK(sch.Snapshot().recovery_generation == 0);
+    CHECK(CountLogContaining("连接恢复：网络已回到在线状态") == recover_logs_before);
+
+    // 真的断线：主备都连不上 → 稳定态 Disconnected
+    cnk::AppConfig down = cfg;
+    down.settings.probe_url = "http://127.0.0.1:1/down";
+    down.settings.probe_timeout_seconds = 1;
+    sch.SetConfig(down);
+    sch.Tick();
+    REQUIRE(sch.State() == cnk::RunState::Disconnected);
+    CHECK(sch.Snapshot().recovery_generation == 0);
+
+    // 网络恢复 → 稳定态从 Disconnected 回到 Online：恢复计数 +1
+    cnk::SimServer srv2;
+    cnk::SimOptions o2;
+    o2.session_active = true;
+    REQUIRE(srv2.Start(o2, err));
+    cnk::AppConfig up = MakeConfig(srv2.BaseUrl(), "u", "p");
+    up.settings.probe_url = srv2.BaseUrl() + "/sim_probe";
+    up.settings.probe_expect = "Microsoft NCSI";
+    up.settings.probe_interval_seconds = 0;
+    sch.SetConfig(up);
+    sch.Tick();
+    REQUIRE(sch.State() == cnk::RunState::Online);
+    CHECK(sch.Snapshot().recovery_generation == 1);
+    CHECK(CountLogContaining("连接恢复：网络已回到在线状态") == recover_logs_before + 1);
+
+    srv2.Stop();
+    srv.Stop();
+}
+
+TEST_CASE("门户拦截后登录成功回到在线也算一次恢复（稳定态非 Online → Online）") {
+    cnk::SimServer srv;
+    cnk::SimOptions o;
+    o.valid_user = "u";
+    o.valid_pass = "p";
+    std::string err;
+    REQUIRE(srv.Start(o, err));
+
+    cnk::AppConfig cfg = MakeConfig(srv.BaseUrl(), "u", "p");
+    cfg.settings.probe_url = srv.BaseUrl() + "/sim_probe";
+    cfg.settings.probe_expect = "Microsoft NCSI";
+    cnk::Scheduler sch(cfg);
+    sch.Tick();   // 门户 → 登录 → 在线（首次连通）
+    REQUIRE(sch.State() == cnk::RunState::Online);
+    CHECK(sch.Snapshot().recovery_generation == 0);
+
+    // 换到另一台未登录的门户：探测到门户拦截 → 自动登录 → 回到在线 = 恢复
+    cnk::SimServer srv2;
+    cnk::SimOptions o2;
+    o2.valid_user = "u";
+    o2.valid_pass = "p";
+    REQUIRE(srv2.Start(o2, err));
+    cnk::AppConfig cfg2 = MakeConfig(srv2.BaseUrl(), "u", "p");
+    cfg2.settings.probe_url = srv2.BaseUrl() + "/sim_probe";
+    cfg2.settings.probe_expect = "Microsoft NCSI";
+    sch.SetConfig(cfg2);
+    sch.Tick();
+    REQUIRE(sch.State() == cnk::RunState::Online);
+    CHECK(sch.Snapshot().recovery_generation == 1);
+
+    srv2.Stop();
+    srv.Stop();
+}
+
+TEST_CASE("探测结果日志写明失败环节与分层（HTTP 状态码失败）") {
+    cnk::SimServer srv;
+    std::string err;
+    REQUIRE(srv.Start(cnk::SimOptions{}, err));
+
+    cnk::AppConfig cfg = MakeConfig(srv.BaseUrl(), "u", "p");
+    cfg.settings.probe_url = srv.BaseUrl() + "/nonexistent";
+    cfg.settings.probe_expect = "Microsoft NCSI";
+    cfg.settings.probe_timeout_seconds = 1;
+
+    cnk::Scheduler sch(cfg);
+    sch.SetFallbackOverride({"http://127.0.0.1:1/fb", ""});   // 备用也本机失败
+    sch.ForceReconnect();
+    sch.Tick();
+    CHECK(sch.State() == cnk::RunState::Disconnected);
+
+    bool saw_line = false;
+    for (const auto& line : cnk::LogTail(500)) {
+        if (line.find("探测结果：offline") != std::string::npos &&
+            line.find("失败环节=探测页 HTTP 状态码") != std::string::npos &&
+            line.find("404") != std::string::npos &&
+            line.find("分层：本机=") != std::string::npos) {
+            saw_line = true;
+            break;
+        }
+    }
+    CHECK(saw_line);
+    srv.Stop();
 }

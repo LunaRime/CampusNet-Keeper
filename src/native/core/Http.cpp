@@ -128,16 +128,18 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
             .count();
     };
 
-    auto fail = [&out, &error](const std::string& msg) {
+    auto fail = [&out, &error](HttpFailStage stage, const std::string& msg) {
         error = msg;
         out.error = msg;
         out.status = 0;  // 返回 false ⇒ status==0：只看 status 不看返回值的调用方也不会误判
+        out.fail_stage = stage;
         return false;
     };
 
     CrackedUrl u;
     if (!CrackUrl(req.url, u))
-        return fail("URL 解析失败（需 http/https 绝对地址）: " + UrlForLog(req.url));
+        return fail(HttpFailStage::UrlParse,
+                    "URL 解析失败（需 http/https 绝对地址）: " + UrlForLog(req.url));
 
     const std::string host_port = WideToUtf8(u.host) + ":" + std::to_string(u.port);
 
@@ -145,16 +147,20 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
     const std::wstring agent = Utf8ToWide(std::string("CampusNetKeeper/") + VersionString());
     WinHttpHandle session{WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
-    if (!session.h) return fail("WinHttpOpen 失败，错误码 " + std::to_string(GetLastError()));
+    if (!session.h)
+        return fail(HttpFailStage::SessionInit,
+                    "WinHttpOpen 失败，错误码 " + std::to_string(GetLastError()));
 
     // 解析/连接/发送/接收四类单步超时。实测 WinHTTP 的粒度很粗（最小约 4 秒，
     // 且服务端稍晚回包仍可能成功），所以真正的兜底是上面的总时限。
     if (!WinHttpSetTimeouts(session, step_timeout, step_timeout, step_timeout, step_timeout))
-        return fail("设置 WinHTTP 超时失败，错误码 " + std::to_string(GetLastError()));
+        return fail(HttpFailStage::SessionInit,
+                    "设置 WinHTTP 超时失败，错误码 " + std::to_string(GetLastError()));
 
     WinHttpHandle connect{WinHttpConnect(session, u.host.c_str(), u.port, 0)};
     if (!connect.h)  // 该调用只创建句柄，不建立 TCP 连接（连接在发送阶段才做）
-        return fail("创建连接句柄失败（" + host_port + "），错误码 " +
+        return fail(HttpFailStage::SessionInit,
+                    "创建连接句柄失败（" + host_port + "），错误码 " +
                     std::to_string(GetLastError()));
 
     const std::wstring verb = Utf8ToWide(req.method);
@@ -162,14 +168,16 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
         connect, verb.c_str(), u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, u.https ? WINHTTP_FLAG_SECURE : 0)};
     if (!request.h)
-        return fail("WinHttpOpenRequest 失败，错误码 " + std::to_string(GetLastError()));
+        return fail(HttpFailStage::RequestOpen,
+                    "WinHttpOpenRequest 失败，错误码 " + std::to_string(GetLastError()));
 
     // WinHTTP 默认跟随重定向（同协议最多 10 跳），"不跟随"必须显式关掉。
     // 看见 302 且 Location 指向别的主机是判定 Portal 劫持的依据；跟随了就只剩 200。
     if (!req.follow_redirects) {
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)))
-            return fail("无法关闭自动重定向，错误码 " + std::to_string(GetLastError()));
+            return fail(HttpFailStage::RequestOpen,
+                        "无法关闭自动重定向，错误码 " + std::to_string(GetLastError()));
     }
 
     std::wstring headers;
@@ -185,30 +193,38 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
         // 真正的 TCP 连接也是在本阶段建立的，故按错误码把"连不上"和"发不出"分开报。
         const DWORD code = GetLastError();
         if (code == ERROR_WINHTTP_CANNOT_CONNECT)
-            return fail("无法连接 " + host_port + "，错误码 " + std::to_string(code));
+            return fail(HttpFailStage::TcpConnect,
+                        "无法连接 " + host_port + "，错误码 " + std::to_string(code));
         if (code == ERROR_WINHTTP_NAME_NOT_RESOLVED)
-            return fail("无法解析主机 " + WideToUtf8(u.host) + "，错误码 " +
+            return fail(HttpFailStage::DnsResolve,
+                        "无法解析主机 " + WideToUtf8(u.host) + "，错误码 " +
                         std::to_string(code));
         if (code == ERROR_WINHTTP_TIMEOUT)
-            return fail("连接或发送超时（WinHTTP 在此阶段不区分两者），错误码 " +
+            return fail(HttpFailStage::Timeout,
+                        "连接或发送超时（WinHTTP 在此阶段不区分两者），错误码 " +
                         std::to_string(code));
-        return fail("发送请求失败，错误码 " + std::to_string(code));
+        return fail(HttpFailStage::SendRequest,
+                    "发送请求失败，错误码 " + std::to_string(code));
     }
 
     if (elapsed_ms() >= total_timeout)
-        return fail("总时限超时（" + std::to_string(total_timeout) + "ms，发送阶段），不再等待响应");
+        return fail(HttpFailStage::Timeout,
+                    "总时限超时（" + std::to_string(total_timeout) + "ms，发送阶段），不再等待响应");
 
     if (!WinHttpReceiveResponse(request, nullptr))
-        return fail("接收响应超时或失败，错误码 " + std::to_string(GetLastError()));
+        return fail(HttpFailStage::ReceiveResponse,
+                    "接收响应超时或失败，错误码 " + std::to_string(GetLastError()));
 
     if (elapsed_ms() >= total_timeout)
-        return fail("总时限超时（" + std::to_string(total_timeout) + "ms，响应头已到达），不再读正文");
+        return fail(HttpFailStage::Timeout,
+                    "总时限超时（" + std::to_string(total_timeout) + "ms，响应头已到达），不再读正文");
 
     DWORD status = 0, sz = sizeof(status);
     if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
                              WINHTTP_NO_HEADER_INDEX))
-        return fail("查询状态码失败，错误码 " + std::to_string(GetLastError()));
+        return fail(HttpFailStage::StatusQuery,
+                    "查询状态码失败，错误码 " + std::to_string(GetLastError()));
     out.status = (int)status;
 
     out.server = QueryHeader(request, WINHTTP_QUERY_SERVER);
@@ -221,12 +237,14 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
     std::string body;
     for (;;) {
         if (elapsed_ms() >= total_timeout)
-            return fail("总时限超时（" + std::to_string(total_timeout) + "ms），正文只读到 " +
+            return fail(HttpFailStage::Timeout,
+                        "总时限超时（" + std::to_string(total_timeout) + "ms），正文只读到 " +
                         std::to_string(body.size()) + " 字节，不完整");
 
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(request, &avail))
-            return fail("读取响应失败，错误码 " + std::to_string(GetLastError()));
+            return fail(HttpFailStage::ReceiveBody,
+                        "读取响应失败，错误码 " + std::to_string(GetLastError()));
         if (avail == 0) break;
         if (body.size() >= kMaxBodyBytes) break;
 
@@ -236,7 +254,8 @@ bool HttpPerform(const HttpRequest& req, HttpResponse& out, std::string& error) 
         char buf[kReadChunk];
         DWORD read = 0;
         if (!WinHttpReadData(request, buf, want, &read))
-            return fail("读取响应失败，错误码 " + std::to_string(GetLastError()));
+            return fail(HttpFailStage::ReceiveBody,
+                        "读取响应失败，错误码 " + std::to_string(GetLastError()));
         if (read == 0) break;
         body.append(buf, read);
     }
